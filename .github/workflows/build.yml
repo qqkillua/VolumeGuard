@@ -169,6 +169,9 @@ jobs:
           if ($new.HasExited) { throw 'the new copy did not take over' }
           if (Test-Path out/vgaudio.dll.vgold) { throw 'the old files were not deleted' }
           Stop-Process $new
+          # an error does not end the program (it shows a message and writes crash.log)
+          $crash = "$env:APPDATA/VolumeGuard/crash.log"
+          if (Test-Path $crash) { Get-Content $crash; throw 'VolumeGuard reported an error, see above' }
           "::notice title=Update::the new copy waited for the old one, took over and deleted the old files"
 
       # Product name and version are part of the signing policy: make sure the exe carries the right ones.

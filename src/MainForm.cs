@@ -733,7 +733,15 @@ namespace VolumeGuard
                 procForm = new ProcessingForm(s, processing, iconOn);
                 procForm.WindowClosed = delegate { if (games.BackToRunning()) processing.SendParams(); };
             }
-            if (!procForm.Visible) procForm.Show(this);
+            if (!procForm.Visible)
+            {
+                // over this window, but wholly on its screen: at 150 % on a laptop there is little to spare
+                var room = Screen.FromControl(this).WorkingArea;
+                procForm.Location = new Point(
+                    Math.Max(room.Left, Math.Min(room.Right - procForm.Width, Left + (Width - procForm.Width) / 2 + Theme.D(24))),
+                    Math.Max(room.Top, Math.Min(room.Bottom - procForm.Height, Top + Theme.D(24))));
+                procForm.Show(this);
+            }
             procForm.Activate();
         }
 

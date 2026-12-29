@@ -143,7 +143,7 @@ namespace VolumeGuard
             {
                 var g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                float cx = e.ImageRectangle.X + e.ImageRectangle.Width / 2f, cy = e.ImageRectangle.Y + e.ImageRectangle.Height / 2f, s = Scale;
+                float cx = e.ImageRectangle.X + e.ImageRectangle.Width / 2f, cy = e.Item.Height / 2f, s = Scale;
                 using (var pen = new Pen(Accent, 1.8f * s) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
                     g.DrawLines(pen, new[] { new PointF(cx - 4 * s, cy), new PointF(cx - 1 * s, cy + 3 * s), new PointF(cx + 5 * s, cy - 4 * s) });
             }

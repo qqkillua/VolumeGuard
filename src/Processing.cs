@@ -487,7 +487,7 @@ namespace VolumeGuard
                     if (frac > 0.005f) Theme.FillRound(g, Theme.Accent, new RectangleF(x0 + w * (1f - frac), top, w * frac, h), h / 2f);
                     val = grDb > -0.5f ? "" : Math.Round(grDb).ToString("0") + " дБ";
                 }
-                TextRenderer.DrawText(g, val.Replace('-', '−'), Font, new Rectangle(Width - Theme.D(64), y, Theme.D(67), rowH), Theme.Text,
+                TextRenderer.DrawText(g, val.Replace('-', '−'), Font, new Rectangle(Width - Theme.D(64), y, Theme.D(64), rowH), Theme.Text,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
             }
             // the ceiling runs through both: the input goes over it, the output does not
@@ -545,7 +545,7 @@ namespace VolumeGuard
             Font = Theme.Font(9f);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            StartPosition = FormStartPosition.CenterParent;
+            StartPosition = FormStartPosition.Manual;   // MainForm.ShowProcessing puts it over the main window
             ShowInTaskbar = false;
             Theme.DarkTitle(this);
             ClientSize = new Size(Theme.D(480), Theme.D(640));
