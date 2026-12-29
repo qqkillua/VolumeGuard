@@ -20,7 +20,7 @@ extern "C" {
 #define VG_API __declspec(dllimport)
 #endif
 
-#define VG_API_VERSION 4
+#define VG_API_VERSION 5
 
 /* results */
 #define VG_OK              0
@@ -88,11 +88,22 @@ VG_API int  vg_list_apps(wchar_t* buffer, int capacity);
 VG_API int  vg_route_app(unsigned int pid, const wchar_t* deviceId);
 /* The device app pid is sent to ("" = the default). Returns the wchar_t count needed, like vg_list_devices. */
 VG_API int  vg_app_route(unsigned int pid, wchar_t* buffer, int capacity);
-/* API 4: the real delay of the running processing, measured: plays 5 short beeps (4 ms, 2 kHz, -6 dBFS)
- * into the source device and finds them in what the output device plays (loopback), on the QPC clock.
- * Does not include what the output device adds after Windows (its DAC / USB / Bluetooth). Blocks ~2.5 s.
- * VG_OK: *ms = median delay; VG_ERR_ARGS: not running; VG_ERR_TIMEOUT: fewer than 3 beeps heard. */
-VG_API int  vg_measure_latency(float* ms, int* beepsHeard);
+/* API 5: the real delay of the running processing, measured, and where it comes from. Plays 5 short beeps (4 ms,
+ * 2 kHz, -6 dBFS) into the source device and 3 (3 kHz) straight into the output device and listens to both devices'
+ * loopback. totalMs = cableMs + programMs + deviceMs. Does not include what the headphones add after their driver
+ * (radio, Bluetooth). Blocks ~4 s.
+ * VG_OK, or VG_ERR_ARGS: not running; VG_ERR_TIMEOUT: fewer than 3 beeps heard. */
+typedef struct vg_latency
+{
+    float totalMs;
+    float cableMs;          /* the source device: from the player's queue to its loopback */
+    float programMs;        /* VolumeGuard: conversion, lookahead, margin in the output queue */
+    float deviceMs;         /* what the output's driver says it holds after Windows */
+    float selfMs;           /* the measurement's own lag (a beep played straight into the output); already subtracted */
+    float clockMs;          /* the whole path by the devices' own clocks (API 4 returned this; for the log) */
+    int   beepsHeard;       /* of 5 */
+} vg_latency;
+VG_API int  vg_measure_latency(vg_latency* latency, int size);
 /* The last error as text (English, for the log / tooltip). Returns its length. */
 VG_API int  vg_last_error(wchar_t* buffer, int capacity);
 

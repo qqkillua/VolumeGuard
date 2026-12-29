@@ -42,7 +42,7 @@ namespace VolumeGuard
         public bool Adopted;
         public float Gain = 1f;         // volume actually applied (<= UserVol)
         public float Env;               // peak envelope of the input signal
-        public float Ms;                // mean square of the level (loudness / smooth mode)
+        public float Ms;                // mean square of the level (loudness mode)
         public float Hold;              // memory of loud peaks (decays over 10 / 30 s)
         public float OutLevel;          // estimated output peak, linear
         public float DisplayPeak;       // highest OutLevel since the window last drew it
@@ -92,15 +92,35 @@ namespace VolumeGuard
         public string DeviceId = "";
         public bool Tray = true;
         /// Catch the start of a sudden loud sound with the device volume (see AudioEngine.TickMaster).
-        public bool AntiClick = true;
+        /// Off by default since 2.8.8: on headsets it dipped the whole device (voice chat too) at every shot.
+        public bool AntiClick;
         /// How fast the volume comes back after a loud sound: 0 fast (~0.6 s), 1 medium (~1.1 s), 2 slow (~2 s).
         public int ReturnSpeed = 1;
         /// How to limit: 0 every peak (fast, may click), 1 loudness over ~0.4 s (peaks up to 6 dB over, 20 ms
-        /// fade down), 2 smooth (loudness over ~3 s, 150 ms fade down, never a sudden cut).
+        /// fade down). The third, "smooth" one (loudness over ~3 s) was removed in 2.8.8: it let every shot through.
         public int LimitMode;
         /// Memory of loud sounds: 0 off, 1 ~10 s, 2 ~30 s. While it lasts the volume does not come back so far
         /// that the same loud sound would again be more than 3 dB over the limit.
-        public int Memory = 1;
+        /// Off by default since 2.8.8: it kept the game quiet for ~10 s after every shot.
+        public int Memory;
+
+        /// The three settings above as one choice (2.8.8): 0 soft, 1 normal, 2 strict, -1 the user's own mix.
+        static readonly int[][] Strengths = { new[] { 1, 1, 0 }, new[] { 0, 1, 0 }, new[] { 0, 2, 1 } };   // mode, return, memory
+        public int Strength
+        {
+            get
+            {
+                for (int i = 0; i < Strengths.Length; i++)
+                    if (LimitMode == Strengths[i][0] && ReturnSpeed == Strengths[i][1] && Memory == Strengths[i][2]) return i;
+                return -1;
+            }
+            set
+            {
+                var x = Strengths[Math.Max(0, Math.Min(2, value))];
+                LimitMode = x[0]; ReturnSpeed = x[1]; Memory = x[2];
+                Dirty = true;
+            }
+        }
         public bool TrayHintShown;
         // Whether peak meters report the level after the volume we set (see README).
         public bool SessionMeterPost = false;
@@ -109,11 +129,55 @@ namespace VolumeGuard
         // Sound processing (2.0): the game plays into ProcSource, VolumeGuard plays the result on ProcOutput.
         public bool ProcOn;
         public string ProcSource = "", ProcOutput = "";
-        public int ProcMode = 1;
-        public float ProcAmount = 50f, ProcCeiling = -1f, ProcGain = 0f;
-        /// Turn the processing on while this game runs (exe name without .exe, lower case) and off when it exits.
-        public bool ProcAuto = true;
-        public string ProcAutoApp = "", ProcAutoTitle = "";
+        /// Runtime: a game that started switched the processing on (saved as off: it comes back with the game).
+        public bool ProcOnByGame;
+        /// The processing's knobs when no game with settings of its own runs, and the games that have them (2.8.8).
+        public readonly ProcParams ProcBase = new ProcParams();
+        public readonly List<GameProfile> Games = new List<GameProfile>();
+        /// Runtime: the game whose settings are in force (null: the general ones).
+        public GameProfile ActiveGame;
+        public ProcParams Proc { get { var g = ActiveGame; return g != null ? g.P : ProcBase; } }
+        public int ProcMode { get { return Proc.Mode; } set { Proc.Mode = value; } }
+        public float ProcAmount { get { return Proc.Amount; } set { Proc.Amount = value; } }
+        public float ProcCeiling { get { return Proc.Ceiling; } set { Proc.Ceiling = value; } }
+        public float ProcGain { get { return Proc.Gain; } set { Proc.Gain = value; } }
+
+        /// The user switched the processing on or off (not a game that started).
+        public void SetProcOn(bool on)
+        {
+            ProcOn = on;
+            ProcOnByGame = false;
+            Dirty = true;
+        }
+
+        public GameProfile FindGame(string exe)
+        {
+            foreach (var g in Games) if (string.Equals(g.Exe, exe, StringComparison.OrdinalIgnoreCase)) return g;
+            return null;
+        }
+
+        /// The game's profile; a new one starts as a copy of the settings in force now.
+        public GameProfile AddGame(string exe, string title)
+        {
+            lock (Sync)
+            {
+                var g = FindGame(exe);
+                if (g == null) Games.Add(g = new GameProfile { Exe = exe.ToLowerInvariant(), P = Proc.Copy() });
+                if (!string.IsNullOrEmpty(title)) g.Title = title;
+                Dirty = true;
+                return g;
+            }
+        }
+
+        public void RemoveGame(GameProfile g)
+        {
+            lock (Sync)
+            {
+                Games.Remove(g);
+                if (ReferenceEquals(ActiveGame, g)) ActiveGame = null;
+                Dirty = true;
+            }
+        }
         /// The device each app played to before "Send the game here" moved it (exe → device id, "" = default),
         /// so it can be put back exactly as it was.
         public Dictionary<string, string> ProcPrevRoute = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -289,6 +353,8 @@ namespace VolumeGuard
         public void ParseLines(IEnumerable<string> lines)
         {
             var s = this;
+            int schema = 1;
+            GameProfile oldAuto = null;
             foreach (var line in lines)
             {
                 try
@@ -305,8 +371,14 @@ namespace VolumeGuard
                             else if (p[1] == "anticlick") s.AntiClick = p[2] == "1";
                             else if (p[1] == "return") s.ReturnSpeed = Math.Max(0, Math.Min(2, (int)PF(p[2], 1f)));
                             else if (p[1] == "loudness") s.LimitMode = p[2] == "1" ? 1 : 0;   // 2.2–2.3
-                            else if (p[1] == "limitmode") s.LimitMode = Math.Max(0, Math.Min(2, (int)PF(p[2], 0f)));
-                            else if (p[1] == "memory") s.Memory = Math.Max(0, Math.Min(2, (int)PF(p[2], 1f)));
+                            else if (p[1] == "limitmode")
+                            {
+                                s.LimitMode = Math.Max(0, Math.Min(2, (int)PF(p[2], 0f)));
+                                // the removed "smooth" mode: loudness with a slow return is the closest
+                                if (s.LimitMode == 2) { s.LimitMode = 1; s.ReturnSpeed = 2; }
+                            }
+                            else if (p[1] == "memory") s.Memory = Math.Max(0, Math.Min(2, (int)PF(p[2], 0f)));
+                            else if (p[1] == "schema") schema = (int)PF(p[2], 1f);
                             else if (p[1] == "trayhint") s.TrayHintShown = p[2] == "1";
                             else if (p[1] == "sessionMeterAfterVolume") s.SessionMeterPost = p[2] == "1";
                             else if (p[1] == "masterMeterPost") s.MasterMeterPost = p[2] == "1";
@@ -314,20 +386,25 @@ namespace VolumeGuard
                             else if (p[1] == "updates") s.CheckUpdates = p[2] == "1";
                             else if (p[1] == "procauto" && p.Length >= 5)
                             {
-                                s.ProcAuto = p[2] == "1";
-                                s.ProcAutoApp = p[3].Trim().ToLowerInvariant();
-                                s.ProcAutoTitle = p[4];
+                                // 2.7–2.8.7: the one game that switched the processing on; its profile is made below
+                                string exe = p[3].Trim().ToLowerInvariant();
+                                if (exe.Length > 0) oldAuto = new GameProfile { Exe = exe, Title = p[4], Auto = p[2] == "1" };
                             }
+                            break;
+                        case "game":
+                            if (p.Length < 8 || p[1].Trim().Length == 0 || s.FindGame(p[1].Trim()) != null) break;
+                            s.Games.Add(new GameProfile
+                            {
+                                Exe = p[1].Trim().ToLowerInvariant(), Title = p[2], Auto = p[3] == "1", P = ParamsOf(p, 4)
+                            });
                             break;
                         case "proc":
                             if (p.Length < 8) break;
                             s.ProcOn = p[1] == "1";
                             s.ProcSource = p[2];
                             s.ProcOutput = p[3];
-                            s.ProcMode = Math.Max(0, Math.Min(2, (int)PF(p[4], 1f)));
-                            s.ProcAmount = Math.Max(0f, Math.Min(100f, PF(p[5], 50f)));
-                            s.ProcCeiling = Math.Max(-24f, Math.Min(0f, PF(p[6], -1f)));
-                            s.ProcGain = Math.Max(-12f, Math.Min(12f, PF(p[7], 0f)));
+                            var b = ParamsOf(p, 4);
+                            s.ProcBase.Mode = b.Mode; s.ProcBase.Amount = b.Amount; s.ProcBase.Ceiling = b.Ceiling; s.ProcBase.Gain = b.Gain;
                             break;
                         case "route":
                             if (p.Length < 3 || p[1].Length == 0) break;
@@ -355,7 +432,35 @@ namespace VolumeGuard
                 }
                 catch { }   // a bad line is skipped, the rest still loads
             }
+            if (oldAuto != null && s.FindGame(oldAuto.Exe) == null)
+            {
+                oldAuto.P = s.ProcBase.Copy();
+                s.Games.Add(oldAuto);
+                s.Dirty = true;
+            }
+            if (schema < Schema)
+            {
+                // settings from 2.8.7 or older: anti-click and the 10 s memory were on by default, not chosen. Both off,
+                // once; whoever wants them turns them on again under "Дополнительно" and that stays.
+                s.AntiClick = false;
+                if (s.Memory == 1) s.Memory = 0;
+                s.Dirty = true;
+            }
         }
+
+        /// Version of the meaning of settings.txt: 2 since 2.8.8.
+        const int Schema = 2;
+
+        static ProcParams ParamsOf(string[] p, int i)
+        {
+            return new ProcParams
+            {
+                Mode = Math.Max(0, Math.Min(2, (int)PF(p[i], 1f))), Amount = Math.Max(0f, Math.Min(100f, PF(p[i + 1], 50f))),
+                Ceiling = Math.Max(-24f, Math.Min(0f, PF(p[i + 2], -1f))), Gain = Math.Max(-12f, Math.Min(12f, PF(p[i + 3], 0f)))
+            };
+        }
+
+        static string[] ParamsText(ProcParams q) { return new[] { q.Mode.ToString(IC), F(q.Amount), F(q.Ceiling), F(q.Gain) }; }
 
         /// Writes settings.txt now; false if it could not (it is tried again later).
         public bool Save()
@@ -373,6 +478,7 @@ namespace VolumeGuard
                 try
                 {
                     sb.AppendLine(Header);
+                    sb.AppendLine("opt|schema|" + Schema.ToString(IC));
                     sb.AppendLine("opt|enabled|" + B(Enabled));
                     sb.AppendLine("opt|device|" + Clean(DeviceId));
                     sb.AppendLine("opt|tray|" + B(Tray));
@@ -385,8 +491,9 @@ namespace VolumeGuard
                     sb.AppendLine("opt|masterMeterPost|" + B(MasterMeterPost));
                     sb.AppendLine("opt|hotkeys|" + B(Hotkeys));
                     sb.AppendLine("opt|updates|" + B(CheckUpdates));
-                    sb.AppendLine(string.Join("|", new[] { "opt", "procauto", B(ProcAuto), Clean(ProcAutoApp), Clean(ProcAutoTitle) }));
-                    sb.AppendLine(string.Join("|", new[] { "proc", B(ProcOn), Clean(ProcSource), Clean(ProcOutput), ProcMode.ToString(IC), F(ProcAmount), F(ProcCeiling), F(ProcGain) }));
+                    sb.AppendLine(string.Join("|", new[] { "proc", B(ProcOn && !ProcOnByGame), Clean(ProcSource), Clean(ProcOutput) }.Concat(ParamsText(ProcBase)).ToArray()));
+                    foreach (var g in Games)
+                        sb.AppendLine(string.Join("|", new[] { "game", Clean(g.Exe), Clean(g.Title), B(g.Auto) }.Concat(ParamsText(g.P)).ToArray()));
                     foreach (var r in ProcPrevRoute)
                         sb.AppendLine(string.Join("|", new[] { "route", Clean(r.Key), Clean(r.Value) }));
                     sb.AppendLine(string.Join("|", new[] { "master", F(Master.UserVol), B(Master.LimitOn), F(Master.LimitDb), B(Master.Pending) }));
@@ -427,8 +534,11 @@ namespace VolumeGuard
 
     static class Limiter
     {
-        /// Below this level (−50 dBFS) the input counts as silence.
+        /// Below this level (−50 dBFS) a stream does not count when several are added up, and the anti-click sleeps.
         public static readonly float Gate = Db.ToLin(-50f);
+        /// Below this level (−80 dBFS) nothing plays: a pause, not a quiet scene. Until 2.8.7 this was Gate too, and in
+        /// a game that fell almost silent after a shot (wind, a distant hum) the volume stayed down for good.
+        public static readonly float Pause = Db.ToLin(-80f);
 
         /// Level assumed for an app we have not heard yet (−3 dBFS): its volume starts already limited,
         /// so the first sound after start-up or after switching the limit on is not too loud.
@@ -470,22 +580,17 @@ namespace VolumeGuard
         /// The peak ceiling the anti-click and the limiter use for a limit, in the current mode.
         public static float PeakLimitDb(float limitDb, int mode) { return mode == 1 ? limitDb + PeakAllowanceDb : limitDb; }
 
-        /// Smooth mode: the level is averaged over this long (an exponential average ≈ a 3 s moving average)…
-        public const double SmoothSec = 1.5;
-        /// …and the volume goes down with these time constants per mode (0 = at once).
-        static readonly double[] AttackSecs = { 0, 0.02, 0.15 };
-        public static double AttackSec(int mode) { return AttackSecs[Math.Max(0, Math.Min(2, mode))]; }
-        public static double LevelSec(int mode) { return mode == 2 ? SmoothSec : LoudnessSec; }
+        /// The volume goes down with this time constant (0 = at once).
+        public static double AttackSec(int mode) { return mode == 1 ? 0.02 : 0.0; }
         /// When the sound gets LOUDER the average follows faster (a sudden loud sound after a calm is caught in
-        /// ~0.1 / ~0.3 s instead of ~0.3 / ~1 s); when it gets quieter it still falls with LevelSec, so the
-        /// volume does not jump back up between shots. A single 30 ms shot still barely moves it.
-        static readonly double[] RiseSecs = { 0.4, 0.1, 0.2 };
-        public static double RiseSec(int mode) { return RiseSecs[Math.Max(0, Math.Min(2, mode))]; }
+        /// ~0.1 s instead of ~0.3 s); when it gets quieter it still falls with LoudnessSec, so the volume does not
+        /// jump back up between shots. A single 30 ms shot still barely moves it.
+        public const double RiseSec = 0.1;
 
         /// One step of a feed-forward peak limiter that works by moving a volume knob.
         /// inPeak — level of the signal before our gain; instant attack, smooth release.
-        /// The envelope only decays while there is sound: during silence the reduced volume is held,
-        /// so a loud sound that starts after a pause does not hit at full volume.
+        /// The envelope decays while anything plays, however quiet; in a pause (Pause) the reduced volume is held,
+        /// so a loud sound that starts after it does not hit at full volume.
         /// Loudness mode (loud = true): ms is the mean square of the level (msCoef = 1 − e^(−dt / LoudnessSec));
         /// the volume follows the average loudness, peaks only have to stay under limit + PeakAllowanceDb.
         /// Memory (holdDecay < 1): hold remembers loud peaks for MemorySec; the peak level used below is never
@@ -495,7 +600,7 @@ namespace VolumeGuard
                                 float limitDb, float floor, float decay, float rel, float msCoef, float msRiseCoef, int mode,
                                 float holdDecay, float attackCoef = 1f)
         {
-            bool sound = inPeak >= Gate;
+            bool sound = inPeak >= Pause;
             env = sound ? Math.Max(inPeak, env * decay) : Math.Max(inPeak, env);
             if (ms <= 0f) ms = env * env;                    // start from what we know
             if (sound)                                         // silence: hold, like the envelope
@@ -503,19 +608,14 @@ namespace VolumeGuard
                 float x = inPeak * inPeak;
                 ms += (x - ms) * (x > ms ? msRiseCoef : msCoef);
             }
-            if (holdDecay < 1f && mode != 2) hold = sound ? Math.Max(inPeak, hold * holdDecay) : Math.Max(inPeak, hold);
+            if (holdDecay < 1f) hold = sound ? Math.Max(inPeak, hold * holdDecay) : Math.Max(inPeak, hold);
             else hold = 0f;
             float peak = Math.Max(env, hold * Db.ToLin(-MemoryAllowanceDb));
             float target = user;
             if (on)
             {
                 float level = (float)Math.Sqrt(ms);
-                if (mode == 2)
-                {
-                    // smooth: only the average over ~3 s counts — single loud sounds pass
-                    if (level > 1e-4f) target = Math.Min(target, Db.ToLin(limitDb) / level);
-                }
-                else if (mode == 1)
+                if (mode == 1)
                 {
                     if (level > 1e-4f) target = Math.Min(target, Db.ToLin(limitDb) / level);
                     if (peak > 1e-4f) target = Math.Min(target, Db.ToLin(limitDb + PeakAllowanceDb) / peak);
@@ -1166,8 +1266,8 @@ namespace VolumeGuard
         {
             decay = (float)Math.Exp(-dt / Limiter.EnvSec(s.ReturnSpeed));
             rel = 1f - (float)Math.Exp(-dt / Limiter.ReturnSec(s.ReturnSpeed));
-            msCoef = 1f - (float)Math.Exp(-dt / Limiter.LevelSec(s.LimitMode));
-            msRiseCoef = 1f - (float)Math.Exp(-dt / Limiter.RiseSec(s.LimitMode));
+            msCoef = 1f - (float)Math.Exp(-dt / Limiter.LoudnessSec);
+            msRiseCoef = 1f - (float)Math.Exp(-dt / Limiter.RiseSec);
             double att = Limiter.AttackSec(s.LimitMode);
             attackCoef = att > 0 ? 1f - (float)Math.Exp(-dt / att) : 1f;
             double memSec = Limiter.MemorySec(s.Memory);
@@ -1279,7 +1379,7 @@ namespace VolumeGuard
 
             // anti-click: how much louder than its limit this app is coming out right now, with the volume
             // that is actually set (the sessions' own volume only acts on the next packet)
-            // (only when limiting every peak: the other modes let short peaks through on purpose)
+            // (only when limiting every peak: the loudness mode lets short peaks through on purpose)
             // (only the streams on the window's device: the device volume does not act on the other devices)
             if (inPeakMain > 4f) inPeakMain = 4f;
             // (not on the device the sound processing records the game from: pulling its volume down would only
@@ -1396,8 +1496,8 @@ namespace VolumeGuard
         {
             t += dt;
             float decay = (float)Math.Exp(-dt / Limiter.EnvSec(s.ReturnSpeed)), rel = 1f - (float)Math.Exp(-dt / Limiter.ReturnSec(s.ReturnSpeed));
-            float msCoef = 1f - (float)Math.Exp(-dt / Limiter.LevelSec(s.LimitMode));
-            float msRiseCoef = 1f - (float)Math.Exp(-dt / Limiter.RiseSec(s.LimitMode));
+            float msCoef = 1f - (float)Math.Exp(-dt / Limiter.LoudnessSec);
+            float msRiseCoef = 1f - (float)Math.Exp(-dt / Limiter.RiseSec);
             double memSec = Limiter.MemorySec(s.Memory);
             float holdDecay = memSec > 0 ? (float)Math.Exp(-dt / memSec) : 1f;
             double att = Limiter.AttackSec(s.LimitMode);

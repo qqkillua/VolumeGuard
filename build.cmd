@@ -9,7 +9,7 @@ if not exist "%CSC%" (
   pause
   exit /b 1
 )
-"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /win32icon:assets\app.ico /out:VolumeGuard.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll src\*.cs
+"%CSC%" /nologo /target:winexe /platform:anycpu /optimize+ /win32icon:assets\app.ico /out:VolumeGuard.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll /r:System.IO.Compression.dll src\*.cs
 if errorlevel 1 (
   echo Сборка не удалась.
   pause

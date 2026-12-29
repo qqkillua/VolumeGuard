@@ -22,6 +22,14 @@ namespace VolumeGuard
         public float SourceMs, OutputMs, LookaheadMs;   // API 2: parts of LatencyMs
     }
 
+    /// ms. Total = Cable + Program + Device; Self (the measurement's own lag) is already taken out.
+    [StructLayout(LayoutKind.Sequential)]
+    struct VgLatency
+    {
+        public float Total, Cable, Program, Device, Self, Clock;
+        public int Heard;
+    }
+
     static class VgNative
     {
         const string Dll = "vgaudio.dll";
@@ -60,9 +68,11 @@ namespace VolumeGuard
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
         public static extern int vg_app_route(uint pid, StringBuilder buffer, int capacity);
 
-        // API 4: the real delay, measured with short beeps
+        // API 5: the real delay, measured with short beeps, by where it comes from
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int vg_measure_latency(out float ms, out int beepsHeard);
+        public static extern int vg_measure_latency(ref VgLatency latency, int size);
+
+        public const int Version = 5;
     }
 
     /// An app that plays sound right now, and the device it plays to.
@@ -127,7 +137,7 @@ namespace VolumeGuard
             }
             try
             {
-                if (VgNative.vg_version() != 4)
+                if (VgNative.vg_version() != VgNative.Version)
                 {
                     UnavailableReason = "vgaudio.dll другой версии — скачайте полный архив релиза заново.";
                     return;
@@ -297,15 +307,28 @@ namespace VolumeGuard
             catch { return ""; }
         }
 
-        /// Measures the real delay of the running processing (blocks ~2.5 s: call it off the UI thread).
-        /// Returns 0 and the delay in ms, or an error code.
-        public int MeasureLatency(out float ms, out int heard)
+        /// Measures the real delay of the running processing (blocks ~4 s: call it off the UI thread).
+        /// Returns 0 and the delay, or an error code.
+        public int MeasureLatency(out VgLatency l)
         {
-            ms = 0f; heard = 0;
-            if (demo) { Thread.Sleep(2500); ms = 23.6f; heard = 5; return 0; }
+            l = new VgLatency();
+            if (demo)
+            {
+                Thread.Sleep(1500);
+                l.Cable = 3.1f; l.Program = 22.8f; l.Device = 5.5f; l.Total = 31.4f; l.Self = 1.9f; l.Heard = 5;
+                return 0;
+            }
             if (!Available) return -1;
-            try { return VgNative.vg_measure_latency(out ms, out heard); }
+            try { return VgNative.vg_measure_latency(ref l, Marshal.SizeOf(typeof(VgLatency))); }
             catch { return -6; }
+        }
+
+        /// "38 мс = кабель 4 + программа 27 + драйвер наушников 7"
+        public static string DescribeLatency(VgLatency l)
+        {
+            // the parts are rounded so that they add up to the total shown
+            int total = (int)Math.Round(l.Total), cable = (int)Math.Round(l.Cable), device = (int)Math.Round(l.Device);
+            return total + " мс = кабель " + cable + " + программа " + Math.Max(0, total - cable - device) + " + драйвер наушников " + device;
         }
 
         /// Windows Settings → Volume mixer, where every app's output device can be chosen by hand.
@@ -381,7 +404,7 @@ namespace VolumeGuard
         {
             problem = false;
             if (!Available) { problem = true; return UnavailableReason; }
-            if (!s.ProcOn) return "Выключено. Звук игры идёт напрямую, без обработки.";
+            if (!s.ProcOn) return "Выключено, звук игры идёт напрямую. С обработкой VolumeGuard видит его на 5 мс вперёд, и даже первый выстрел не громче потолка.";
             if (s.ProcSource.Length == 0 || s.ProcOutput.Length == 0) { problem = true; return "Выберите оба устройства."; }
             if (s.ProcSource == s.ProcOutput) { problem = true; return "Источник и наушники должны быть разными устройствами."; }
             if (starting) return "Запуск…";
@@ -390,10 +413,8 @@ namespace VolumeGuard
             {
                 case VgNative.StateRunning:
                     // the parts, so it is clear where the delay comes from
-                    return "Работает · задержка ≈ " + Math.Round(st.LatencyMs) + " мс · " +
-                           Khz(st.SourceRate) + " → " + Khz(st.OutputRate) + " кГц\n" +
-                           "источник " + Ms(st.SourceMs) + " + буфер " + Ms(st.BufferMs) +
-                           " + вывод " + Ms(st.OutputMs) + " + лимитер " + Ms(st.LookaheadMs) + " мс";
+                    return "Работает, расчётная задержка " + Math.Round(st.LatencyMs) + " мс (" + Khz(st.SourceRate) + " → " + Khz(st.OutputRate) + " кГц)\n" +
+                           "Источник " + Ms(st.SourceMs) + ", буфер " + Ms(st.BufferMs) + ", вывод " + Ms(st.OutputMs) + ", лимитер " + Ms(st.LookaheadMs) + " мс";
                 case VgNative.StateBuffering: return "Ждём звук от источника…";
                 case VgNative.StateReconnecting: problem = true; return "Устройство пропало или сменило формат — переподключаемся…";
                 case VgNative.StateStarting: return "Запуск…";
@@ -412,55 +433,18 @@ namespace VolumeGuard
         }
     }
 
-    /// Rounded flat button; Selected draws it in the accent colour (used for the mode switch).
-    class FlatButton : Control
-    {
-        bool selected, hover;
-
-        public FlatButton()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.ResizeRedraw, true);
-            Cursor = Cursors.Hand;
-            ForeColor = Theme.Text;
-            Height = Theme.D(30);
-        }
-
-        public bool Selected { get { return selected; } set { selected = value; Invalidate(); } }
-
-        public void FitWidth()
-        {
-            Width = TextRenderer.MeasureText(Text ?? "", Font).Width + Theme.D(24);
-        }
-
-        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
-        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = false; Invalidate(); }
-        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Color fill = !Enabled ? Theme.Card : selected ? Theme.Accent : hover ? Theme.Track : Theme.Card;
-            Theme.FillRound(g, fill, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Theme.D(7));
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? (selected ? Color.White : ForeColor) : Theme.Sub,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-        }
-    }
-
     /// Input / output level and the amount of reduction, with readable ballistics.
-    class LevelMeter : Control
+    class LevelMeter : FlatControl
     {
         float inDb = -100f, outDb = -100f, grDb = 0f;
         public float CeilingDb = -1f;
 
         public LevelMeter()
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.ResizeRedraw, true);
-            Height = Theme.D(72);
+            Height = Theme.D(66);
+            TabStop = false;
+            SetStyle(ControlStyles.Selectable, false);
+            Cursor = Cursors.Default;
         }
 
         /// New peaks since the last update; dt in seconds. Bars jump up at once and fall at 20 dB/s.
@@ -478,47 +462,38 @@ namespace VolumeGuard
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
-            g.Clear(BackColor);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            int lw = Theme.D(78), rowH = Height / 3, barH = Theme.D(8);
-            float x0 = lw, w = Width - lw - Theme.D(70);
-            string[] names = { "Вход", "Выход", "Сжатие" };
+            Clear(g);
+            int rowH = Height / 3;
+            float x0 = Theme.D(Theme.LabelCol), w = Width - x0 - Theme.D(64), h = Math.Max(2f, Theme.D(3)), cx = x0 + w * Db.DbToPos(CeilingDb);
+            string[] names = { "Вход", "Выход", "Убавлено" };
             for (int row = 0; row < 3; row++)
             {
                 int y = row * rowH;
-                TextRenderer.DrawText(g, names[row], Font, new Rectangle(0, y, lw, rowH), Theme.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
-                var track = new RectangleF(x0, y + (rowH - barH) / 2f, w, barH);
-                Theme.FillRound(g, Theme.Track, track, barH / 2f);
+                float top = y + (rowH - h) / 2f;
+                TextRenderer.DrawText(g, names[row], Font, new Rectangle(-Theme.D(2), y, (int)x0, rowH), Theme.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+                Theme.FillRound(g, Theme.Line, new RectangleF(x0, top, w, h), h / 2f);
                 string val;
                 if (row < 2)
                 {
-                    float db = row == 0 ? inDb : outDb;
-                    float pos = Db.DbToPos(db);
-                    if (pos > 0.005f)
-                    {
-                        Color c = row == 0 && db > CeilingDb + 0.05f ? Theme.Warn : Theme.Meter;
-                        Theme.FillRound(g, c, new RectangleF(x0, track.Y, Math.Max(barH, w * pos), barH), barH / 2f);
-                    }
-                    val = db <= -59.5f ? "—" : Math.Round(db).ToString("0") + " дБ";
-                    if (row == 1)
-                    {
-                        // ceiling marker
-                        float cx = x0 + w * Db.DbToPos(CeilingDb);
-                        using (var b = new SolidBrush(Theme.Red))
-                            g.FillRectangle(b, cx - Theme.D(1), track.Y - Theme.D(4), Theme.D(2), barH + Theme.D(8));
-                    }
+                    float db = row == 0 ? inDb : outDb, mx = x0 + w * Db.DbToPos(db);
+                    if (mx > x0 + 1) Theme.FillRound(g, Theme.Level, new RectangleF(x0, top, Math.Min(mx, cx) - x0, h), h / 2f);
+                    if (mx > cx + 1) Theme.FillRound(g, Theme.Warn, new RectangleF(cx, top, mx - cx, h), h / 2f);
+                    val = db <= -59.5f ? "" : Math.Round(db).ToString("0") + " дБ";
                 }
                 else
                 {
                     // reduction grows from the right, 0…-24 dB
                     float frac = Math.Min(1f, -grDb / 24f);
-                    if (frac > 0.005f)
-                        Theme.FillRound(g, Theme.Accent, new RectangleF(x0 + w * (1f - frac), track.Y, Math.Max(barH, w * frac), barH), barH / 2f);
-                    val = grDb > -0.5f ? "0 дБ" : Math.Round(grDb).ToString("0") + " дБ";
+                    if (frac > 0.005f) Theme.FillRound(g, Theme.Accent, new RectangleF(x0 + w * (1f - frac), top, w * frac, h), h / 2f);
+                    val = grDb > -0.5f ? "" : Math.Round(grDb).ToString("0") + " дБ";
                 }
-                TextRenderer.DrawText(g, val, Font, new Rectangle((int)(x0 + w) + Theme.D(4), y, Theme.D(66), rowH), Theme.Text,
+                TextRenderer.DrawText(g, val.Replace('-', '−'), Font, new Rectangle(Width - Theme.D(64), y, Theme.D(67), rowH), Theme.Text,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
             }
+            // the ceiling runs through both: the input goes over it, the output does not
+            float bw = Theme.D(4);
+            Theme.FillRound(g, Theme.Bg, new RectangleF(cx - bw / 2f - Theme.D(2), Theme.D(3), bw + Theme.D(4), 2 * rowH - Theme.D(6)), 0);
+            Theme.FillRound(g, Theme.Text, new RectangleF(cx - bw / 2f, Theme.D(3), bw, 2 * rowH - Theme.D(6)), bw / 2f);
         }
     }
 
@@ -527,9 +502,9 @@ namespace VolumeGuard
     {
         readonly Settings s;
         readonly Processing proc;
-        readonly ToggleSwitch onSw = new ToggleSwitch();
-        readonly ComboBox srcBox = new ComboBox(), outBox = new ComboBox();
-        readonly FlatButton[] modeBtns = new FlatButton[3];
+        readonly ToggleSwitch onSw = new ToggleSwitch { TextFirst = true };
+        readonly Picker srcBox = new Picker(), outBox = new Picker();
+        readonly Segments modes = new Segments(ModeNames);
         readonly Label modeInfo = new Label();
         readonly FlatSlider amount = new FlatSlider(), ceiling = new FlatSlider(), gain = new FlatSlider();
         readonly Label amountVal = new Label(), ceilingVal = new Label(), gainVal = new Label();
@@ -537,8 +512,13 @@ namespace VolumeGuard
         readonly Label status = new Label();
         readonly FlatButton routeBtn = new FlatButton();
         readonly Label routeInfo = new Label();
+        readonly Picker profileBox = new Picker();
+        readonly Label profileInfo = new Label();
         readonly ToggleSwitch autoSw = new ToggleSwitch();
-        readonly LinkLabel measureLink = new LinkLabel();
+        readonly LinkLabel removeLink;
+        /// The window closed: the settings of the running game (or the general ones) come back.
+        public Action WindowClosed;
+        readonly LinkLabel measureLink;
         readonly Label measureInfo = new Label();
         volatile bool measuring;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -546,12 +526,12 @@ namespace VolumeGuard
         bool filling;
         DateTime lastPoll = DateTime.UtcNow;
 
-        static readonly string[] ModeNames = { "Только лимитер", "Comfort", "Tactical" };
+        static readonly string[] ModeNames = { "Лимитер", "Comfort", "Tactical" };
         static readonly string[] ModeHelp =
         {
-            "Громкие звуки не поднимаются выше потолка, всё остальное — без изменений.",
-            "Мягко выравнивает громкость: взрывы и выстрелы тише, тихие звуки чуть громче. Для долгих сессий.",
-            "Сильное выравнивание для шутеров: шаги и перезарядка слышны лучше, выстрелы и взрывы не оглушают."
+            "Громкое не выше потолка, остальное без изменений.",
+            "Взрывы и выстрелы тише, тихое чуть громче. Для долгих сессий.",
+            "Сильно выравнивает: шаги слышны лучше, выстрелы не оглушают."
         };
 
         public ProcessingForm(Settings s, Processing proc, Icon icon)
@@ -567,211 +547,200 @@ namespace VolumeGuard
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = false;
-            ClientSize = new Size(Theme.D(470), Theme.D(640));
+            Theme.DarkTitle(this);
+            ClientSize = new Size(Theme.D(480), Theme.D(640));
 
-            int x = Theme.D(18), w = ClientSize.Width - 2 * x, y = Theme.D(14);
+            int x = Theme.D(Theme.Margin), w = ClientSize.Width - 2 * x, y = Theme.D(16), col = x + Theme.D(Theme.LabelCol), cw = w - Theme.D(Theme.LabelCol);
 
-            var title = new Label { Text = "Обработка звука", Font = Theme.Bold(13f), AutoSize = true, Location = new Point(x - Theme.D(2), y) };
-            var beta = new Label { Text = "БЕТА", Font = Theme.Bold(7.5f), ForeColor = Theme.Bg, BackColor = Theme.Warn, AutoSize = true, Padding = new Padding(Theme.D(3), Theme.D(1), Theme.D(3), Theme.D(1)) };
+            // what it is, whether it is on, and how it is doing
+            var title = new Label { Text = "Обработка звука", Font = Theme.Bold(15f), AutoSize = true, Location = new Point(x - Theme.D(4), y) };
             Controls.Add(title);
-            beta.Location = new Point(title.Right + Theme.D(6), y + Theme.D(7));
-            Controls.Add(beta);
             onSw.Text = "Включить";
-            onSw.Font = Theme.Bold(10f);
-            onSw.BackColor = Theme.Bg;
+            onSw.Font = Theme.Font(9f);
             onSw.FitWidth();
-            onSw.Height = Theme.D(28);
-            onSw.Location = new Point(ClientSize.Width - x - onSw.Width, y + Theme.D(2));
+            onSw.Height = Theme.D(30);
+            onSw.Location = new Point(ClientSize.Width - x - onSw.Width + 2, y);
             onSw.Checked = s.ProcOn;
-            onSw.CheckedChanged += delegate { s.ProcOn = onSw.Checked; s.Dirty = true; proc.Apply(); };
+            onSw.CheckedChanged += delegate { s.SetProcOn(onSw.Checked); proc.Apply(); };
             Controls.Add(onSw);
-            title.SizeChanged += delegate { beta.Left = title.Right + Theme.D(6); };
-            y += Theme.D(44);
+            y += Theme.D(36);
+            status.Font = Theme.Font(8.5f);
+            status.Location = new Point(x - Theme.D(2), y);
+            y = Para(status, w, 2) + Theme.D(10);
 
-            var intro = new Label
-            {
-                Text = "Игра выводит звук на отдельное устройство (виртуальный кабель или неиспользуемый выход). " +
-                       "VolumeGuard обрабатывает его — с задержкой 5 мс на «взгляд вперёд», так что даже первый выстрел " +
-                       "не бывает громче потолка — и отдаёт в наушники.",
-                ForeColor = Theme.Sub, Location = new Point(x, y)
-            };
-            y = Para(intro, w) + Theme.D(8);
-
-            y = AddDeviceRow("Игра играет в", srcBox, x, y, w);
-            y = AddDeviceRow("Слушать в", outBox, x, y, w);
+            y = AddPicker("Игра играет в", srcBox, x, y, w);
+            y = AddPicker("Слушать в", outBox, x, y, w);
             // no virtual cable yet: offer the one that ships in the archive
             string cableSetup = Processing.BundledCableSetup();
             if (proc.Available && cableSetup != null && !Processing.CableInstalled(proc.ListDevices()))
             {
-                var cableBtn = new FlatButton { Text = "Установить VB-CABLE", Font = Theme.Font(9f), Location = new Point(x + Theme.D(92), y) };
+                var cableBtn = new FlatButton { Text = "Установить VB-CABLE", Font = Theme.Font(9f), Location = new Point(col, y), Selected = true };
                 cableBtn.FitWidth();
                 cableBtn.Click += delegate { InstallCable(cableSetup); };
                 Controls.Add(cableBtn);
                 var cableInfo = new Label
                 {
-                    Text = "Виртуальный кабель для игры, в комплекте. VB-Audio, donationware — vb-cable.com",
+                    Text = "Виртуальный кабель для игры, в комплекте. VB-Audio, donationware, vb-cable.com",
                     ForeColor = Theme.Sub, Font = Theme.Font(8f), Location = new Point(cableBtn.Right + Theme.D(10), y)
                 };
-                int bottom = Para(cableInfo, w - Theme.D(92) - cableBtn.Width - Theme.D(10));
-                y = Math.Max(bottom, cableBtn.Bottom) + Theme.D(10);
+                y = Math.Max(Para(cableInfo, cw - cableBtn.Width - Theme.D(10)), cableBtn.Bottom) + Theme.D(8);
             }
             srcBox.SelectedIndexChanged += delegate { OnDeviceChosen(srcBox, true); };
             outBox.SelectedIndexChanged += delegate { OnDeviceChosen(outBox, false); };
 
             // send the game to the source device right from here (what Windows' volume mixer does)
-            routeBtn.Text = "Направить игру сюда ▾";
+            routeBtn.Text = "Направить игру в кабель";
             routeBtn.Font = Theme.Font(9f);
-            routeBtn.Location = new Point(x + Theme.D(92), y);
+            routeBtn.Location = new Point(col, y);
             routeBtn.FitWidth();
             routeBtn.Click += delegate { ShowRouteMenu(); };
             Controls.Add(routeBtn);
-            var how = new LinkLabel
-            {
-                Text = "или вручную: Громкость приложений →",
-                AutoSize = false, Location = new Point(routeBtn.Right + Theme.D(10), y + Theme.D(7)),
-                LinkColor = Theme.Accent, ActiveLinkColor = Theme.Text, VisitedLinkColor = Theme.Accent, Font = Theme.Font(8f)
-            };
-            int linkFrom = how.Text.IndexOf("Громкость", StringComparison.Ordinal);
-            how.LinkArea = new LinkArea(linkFrom, how.Text.Length - linkFrom);
-            how.LinkClicked += delegate { Processing.OpenAppVolumeSettings(); };
-            Para(how, w - (how.Left - x));
-            y = routeBtn.Bottom + Theme.D(6);
+            y = routeBtn.Bottom + Theme.D(4);
             routeInfo.ForeColor = Theme.Sub;
-            routeInfo.Font = Theme.Font(8f);
-            routeInfo.Location = new Point(x + Theme.D(92), y);
-            routeInfo.Text = "Выберите игру — она станет играть в устройство «Игра играет в», Windows это запомнит. " +
-                             "Обработка будет включаться сама, пока игра запущена.";
-            y = Para(routeInfo, w - Theme.D(92)) + Theme.D(4);
-            autoSw.BackColor = Theme.Bg;
-            autoSw.Font = Theme.Font(9f);
-            autoSw.Location = new Point(x + Theme.D(92), y);
-            autoSw.CheckedChanged += delegate { s.ProcAuto = autoSw.Checked; s.Dirty = true; };
-            Controls.Add(autoSw);
-            SyncAuto();
-            y = autoSw.Bottom + Theme.D(14);
+            routeInfo.Font = Theme.Font(8.5f);
+            routeInfo.Location = new Point(col - Theme.D(2), y);
+            routeInfo.Text = "Windows запомнит выбор, а у игры появятся свои настройки.";
+            y = Para(routeInfo, cw, 2) + Theme.D(8);
 
-            Controls.Add(new Label { Text = "Режим", ForeColor = Theme.Sub, Location = new Point(x, y + Theme.D(6)), AutoSize = true });
-            int bx = x + Theme.D(92), bw = (w - Theme.D(92) - Theme.D(12)) / 3;
-            for (int i = 0; i < 3; i++)
-            {
-                int mode = i;
-                var b = new FlatButton { Text = ModeNames[i], Font = Theme.Font(9f), Location = new Point(bx + i * (bw + Theme.D(6)), y), Width = bw };
-                b.Click += delegate { s.ProcMode = mode; s.Dirty = true; SyncMode(); proc.SendParams(); };
-                modeBtns[i] = b;
-                Controls.Add(b);
-            }
-            y += Theme.D(36);
+            // whose settings the controls below show and change: the general ones or a game's own (2.8.8)
+            y = AddPicker("Настройки", profileBox, x, y, w);
+            profileBox.SelectedIndexChanged += delegate { OnProfileChosen(); };
+            autoSw.Font = Theme.Font(9f);
+            autoSw.Text = "Включать обработку вместе с игрой";
+            autoSw.FitWidth();
+            autoSw.Location = new Point(col, y);
+            autoSw.CheckedChanged += delegate { if (s.ActiveGame != null) { s.ActiveGame.Auto = autoSw.Checked; s.Dirty = true; } };
+            Controls.Add(autoSw);
+            removeLink = Theme.Link("Удалить", RemoveProfile);
+            Controls.Add(removeLink);
+            removeLink.Location = new Point(x + w - removeLink.PreferredWidth + Theme.D(3), y + Theme.D(3));
+            profileInfo.ForeColor = Theme.Sub;
+            profileInfo.Font = Theme.Font(8.5f);
+            profileInfo.Location = new Point(col - Theme.D(2), y);
+            profileInfo.Text = BaseProfileInfo;
+            y = Math.Max(Para(profileInfo, cw), autoSw.Bottom) + Theme.D(10);
+
+            Controls.Add(RowLabel("Режим", x, y));
+            modes.SetBounds(col, y, cw, modes.Height);
+            modes.Picked += delegate { s.ProcMode = modes.Index; s.Dirty = true; SyncMode(); proc.SendParams(); };
+            Controls.Add(modes);
+            y = modes.Bottom + Theme.D(4);
             modeInfo.ForeColor = Theme.Sub;
-            modeInfo.Location = new Point(bx, y);
+            modeInfo.Font = Theme.Font(8.5f);
+            modeInfo.Location = new Point(col - Theme.D(2), y);
             int helpH = 0;
             foreach (var h in ModeHelp)
             {
                 modeInfo.Text = h;
-                helpH = Math.Max(helpH, Para(modeInfo, w - Theme.D(92)) - y);   // room for the longest one
+                helpH = Math.Max(helpH, Para(modeInfo, cw) - y);   // room for the longest one
             }
             modeInfo.Height = helpH;
-            y += helpH + Theme.D(10);
+            y += helpH + Theme.D(6);
 
             y = AddSlider("Сила", amount, amountVal, x, y, w);
             y = AddSlider("Потолок", ceiling, ceilingVal, x, y, w);
             y = AddSlider("Усиление", gain, gainVal, x, y, w);
-            amount.Value = s.ProcAmount / 100f;
-            ceiling.Value = 1f + s.ProcCeiling / 24f;   // -24…0 dB
-            gain.Value = (s.ProcGain + 12f) / 24f;
             amount.ValueChanged += delegate { s.ProcAmount = (float)Math.Round(amount.Value * 100f); OnParamsChanged(); };
             ceiling.ValueChanged += delegate { s.ProcCeiling = (float)Math.Round(-24f * (1f - ceiling.Value) * 2f) / 2f; OnParamsChanged(); };
             gain.ValueChanged += delegate { s.ProcGain = (float)Math.Round((gain.Value * 24f - 12f) * 2f) / 2f; OnParamsChanged(); };
-            y += Theme.D(8);
+            y += Theme.D(6);
 
-            meter.BackColor = Theme.Bg;
             meter.Font = Theme.Font(9f);
             meter.Location = new Point(x, y);
             meter.Width = w;
             Controls.Add(meter);
             y += meter.Height + Theme.D(10);
 
-            status.AutoSize = false;
-            status.Location = new Point(x, y);
-            status.Text = "Работает · задержка ≈ 20 мс · 48 → 48 кГц\nисточник 3 + буфер 0 + вывод 12 + лимитер 5 мс\n· пропусков: 0";   // room for three lines
-            y = Para(status, w) + Theme.D(8);   // two lines of room
-            status.Text = "";
-
-            // the real delay, measured end to end with five short beeps
-            measureLink.Text = "Проверить настоящую задержку";
-            measureLink.AutoSize = true;
-            measureLink.Location = new Point(x, y);
-            measureLink.LinkColor = Theme.Accent; measureLink.ActiveLinkColor = Theme.Text; measureLink.VisitedLinkColor = Theme.Accent;
-            measureLink.LinkClicked += delegate { Measure(); };
+            // the real delay, measured with short beeps
+            measureLink = Theme.Link("Измерить задержку", Measure);
+            measureLink.Location = new Point(x - Theme.D(2), y);
             Controls.Add(measureLink);
             measureInfo.ForeColor = Theme.Sub;
-            measureInfo.Font = Theme.Font(8f);
-            measureInfo.Location = new Point(x, measureLink.Bottom + Theme.D(2));
-            measureInfo.Text = "Прозвучат 5 коротких сигналов: программа замерит, когда каждый дошёл до наушников. Лучше в тишине.";
-            y = Para(measureInfo, w) + Theme.D(8);
+            measureInfo.Font = Theme.Font(8.5f);
+            measureInfo.Location = new Point(x - Theme.D(2), measureLink.Bottom + Theme.D(2));
+            measureInfo.Text = "Прозвучат 8 коротких сигналов. Станет видно, сколько добавляют кабель, программа и драйвер наушников. Лучше в тишине.";
+            y = Para(measureInfo, w, 3) + Theme.D(10);
 
-            var note = new Label
+            foreach (Control c in Controls) c.BackColor = Theme.Bg;
+            ClientSize = new Size(ClientSize.Width, y);
+            int need = y;
+            MainForm.FitScreen(this);
+            if (ClientSize.Height < need)
             {
-                Text = "Громкость самого устройства-источника держите на 100 %: Windows отдаёт его звук уже после этой громкости. " +
-                       "Громкость игры регулируйте в VolumeGuard или в игре.",
-                ForeColor = Theme.Sub, Font = Theme.Font(8f), Location = new Point(x, y)
-            };
-            y = Para(note, w) + Theme.D(4);
-            ClientSize = new Size(ClientSize.Width, y + Theme.D(6));
+                // a small screen at a large scale: scroll what does not fit
+                AutoScroll = true;
+                ClientSize = new Size(ClientSize.Width + SystemInformation.VerticalScrollBarWidth, ClientSize.Height);
+            }
+            new ToolTip { AutoPopDelay = 15000 }.SetToolTip(srcBox,
+                "Громкость этого устройства в Windows держите на 100 %: его звук приходит в обработку уже после неё.");
 
-            SyncMode();
-            UpdateValueLabels();
+            SyncParams();
             FillDevices();
             bool on = proc.Available;
-            foreach (Control c in Controls) if (c != status && c != intro && c != title && c != beta) c.Enabled = on;
-            SyncAuto();
+            foreach (Control c in Controls) if (c != status && c != title) c.Enabled = on;
+            SyncProfiles();
 
             timer.Interval = 50;
             timer.Tick += delegate { OnTick(); };
         }
 
-        /// Adds a wrapped label of width w, as tall as its text needs; returns the y below it.
-        int Para(Label l, int w)
+        static Label RowLabel(string text, int x, int y)
+        {
+            return new Label
+            {
+                Text = text, ForeColor = Theme.Sub, Location = new Point(x - Theme.D(2), y), Size = new Size(Theme.D(Theme.LabelCol), Theme.D(30)),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+        }
+
+        /// Adds a wrapped label of width w, as tall as its text (at least minLines lines) needs; returns the y below it.
+        int Para(Label l, int w, int minLines = 1)
         {
             l.AutoSize = false;
             if (!Controls.Contains(l)) Controls.Add(l);   // first, so it has the form's font
             var size = TextRenderer.MeasureText(l.Text, l.Font, new Size(w, 2000), TextFormatFlags.WordBreak);
-            l.Size = new Size(w, Math.Max(size.Height, l.Font.Height) + Theme.D(4));
+            l.Size = new Size(w, Math.Max(size.Height, l.Font.Height * minLines) + Theme.D(4));
             return l.Bottom;
         }
 
-        int AddDeviceRow(string label, ComboBox box, int x, int y, int w)
+        int AddPicker(string label, Picker box, int x, int y, int w)
         {
-            Controls.Add(new Label { Text = label, ForeColor = Theme.Sub, Location = new Point(x, y + Theme.D(4)), Size = new Size(Theme.D(92), Theme.D(22)) });
-            box.DropDownStyle = ComboBoxStyle.DropDownList;
-            box.FlatStyle = FlatStyle.Flat;
-            box.BackColor = Theme.Card;
-            box.ForeColor = Theme.Text;
-            box.Location = new Point(x + Theme.D(92), y);
-            box.Width = w - Theme.D(92);
+            int lw = Theme.D(Theme.LabelCol);
+            Controls.Add(RowLabel(label, x, y));
+            box.SetBounds(x + lw, y, w - lw, box.Height);
             Controls.Add(box);
-            return y + Theme.D(34);
+            return y + Theme.D(36);
         }
 
         int AddSlider(string label, FlatSlider sl, Label val, int x, int y, int w)
         {
-            Controls.Add(new Label { Text = label, ForeColor = Theme.Sub, Location = new Point(x, y + Theme.D(3)), Size = new Size(Theme.D(92), Theme.D(22)) });
-            sl.BackColor = Theme.Bg;
-            sl.Location = new Point(x + Theme.D(86), y);
-            sl.Width = w - Theme.D(86) - Theme.D(64);
+            int lw = Theme.D(Theme.LabelCol);
+            Controls.Add(RowLabel(label, x, y - Theme.D(3)));
+            sl.SetBounds(x + lw - Theme.D(8), y, w - lw - Theme.D(56) + Theme.D(8), Theme.D(24));
             Controls.Add(sl);
             val.AutoSize = false;
             val.TextAlign = ContentAlignment.MiddleRight;
-            val.Location = new Point(x + w - Theme.D(64), y);
-            val.Size = new Size(Theme.D(64), Theme.D(24));
+            val.SetBounds(x + w - Theme.D(64), y, Theme.D(64), Theme.D(24));
             Controls.Add(val);
-            return y + Theme.D(34);
+            sl.BringToFront();
+            return y + Theme.D(30);
         }
 
         void SyncMode()
         {
-            for (int i = 0; i < 3; i++) modeBtns[i].Selected = s.ProcMode == i;
+            modes.Index = s.ProcMode;
             modeInfo.Text = ModeHelp[Math.Max(0, Math.Min(2, s.ProcMode))];
             amount.Enabled = proc.Available && s.ProcMode != 0;   // the strength is a Game mode setting
+        }
+
+        /// The controls take the values of the settings in force (they do not fire events when set from code).
+        void SyncParams()
+        {
+            amount.Value = s.ProcAmount / 100f;
+            ceiling.Value = 1f + s.ProcCeiling / 24f;   // -24…0 dB
+            gain.Value = (s.ProcGain + 12f) / 24f;
+            SyncMode();
+            UpdateValueLabels();
         }
 
         void OnParamsChanged()
@@ -785,8 +754,8 @@ namespace VolumeGuard
         {
             var ic = System.Globalization.CultureInfo.InvariantCulture;
             amountVal.Text = s.ProcAmount.ToString("0", ic) + " %";
-            ceilingVal.Text = s.ProcCeiling.ToString("0.#", ic) + " дБ";
-            gainVal.Text = (s.ProcGain > 0 ? "+" : "") + s.ProcGain.ToString("0.#", ic) + " дБ";
+            ceilingVal.Text = s.ProcCeiling.ToString("0.#", ic).Replace('-', '−') + " дБ";
+            gainVal.Text = (s.ProcGain > 0 ? "+" : "") + s.ProcGain.ToString("0.#", ic).Replace('-', '−') + " дБ";
             meter.CeilingDb = s.ProcCeiling;
         }
 
@@ -810,21 +779,21 @@ namespace VolumeGuard
             finally { filling = false; }
         }
 
-        void Fill(ComboBox box, string selectedId)
+        void Fill(Picker box, string selectedId)
         {
             box.Items.Clear();
-            box.Items.Add("— не выбрано —");
+            box.Items.Add("Не выбрано");
             int sel = 0;
             for (int i = 0; i < devices.Count; i++)
             {
-                box.Items.Add(devices[i].Name + (devices[i].IsDefault ? "  (по умолчанию)" : ""));
+                box.Items.Add(devices[i].Name);
                 if (devices[i].Id == selectedId) sel = i + 1;
             }
-            if (sel == 0 && selectedId.Length > 0) { box.Items.Add("(отключено) " + selectedId); sel = box.Items.Count - 1; }
+            if (sel == 0 && selectedId.Length > 0) { box.Items.Add("Устройство отключено"); sel = box.Items.Count - 1; }
             box.SelectedIndex = sel;
         }
 
-        void OnDeviceChosen(ComboBox box, bool source)
+        void OnDeviceChosen(Picker box, bool source)
         {
             if (filling) return;
             int i = box.SelectedIndex;
@@ -869,17 +838,17 @@ namespace VolumeGuard
             if (!s.ProcOn || proc.Status().State != VgNative.StateRunning)
             {
                 measureInfo.ForeColor = Theme.Warn;
-                measureInfo.Text = "Сначала включите обработку — замер идёт через неё.";
+                measureInfo.Text = "Сначала включите обработку: замер идёт через неё.";
                 return;
             }
             measuring = true;
             measureLink.Enabled = false;
             measureInfo.ForeColor = Theme.Sub;
-            measureInfo.Text = "Измеряю… (5 коротких сигналов)";
+            measureInfo.Text = "Измеряю… (8 коротких сигналов)";
             ThreadPool.QueueUserWorkItem(delegate
             {
-                float ms; int heard;
-                int r = proc.MeasureLatency(out ms, out heard);
+                VgLatency l;
+                int r = proc.MeasureLatency(out l);
                 try
                 {
                     BeginInvoke(new Action(delegate
@@ -888,15 +857,15 @@ namespace VolumeGuard
                         measureLink.Enabled = true;
                         if (r == 0)
                         {
-                            measureInfo.ForeColor = Theme.Meter;
-                            measureInfo.Text = "Настоящая задержка: " + Math.Round(ms) + " мс (по " + heard + " сигналам из 5). " +
-                                               "Сами наушники добавляют ещё своё: проводные ~1–5 мс, радио 15–30, Bluetooth 150+.";
+                            measureInfo.ForeColor = Theme.Text;
+                            measureInfo.Text = "Задержка: " + Processing.DescribeLatency(l) + ". Опоздание самого замера (" +
+                                               Math.Round(l.Self) + " мс) уже вычтено. Наушники добавят своё: провод 1–5 мс, радио 15–30, Bluetooth 150+.";
                         }
                         else
                         {
                             measureInfo.ForeColor = Theme.Warn;
                             measureInfo.Text = r == -7
-                                ? "Сигналы не дошли (услышано " + heard + " из 5): слишком громко вокруг или обработка в обходе. Попробуйте в тишине."
+                                ? "Сигналы не дошли (услышано " + l.Heard + " из 5): слишком громко вокруг или обработка в обходе. Попробуйте в тишине."
                                 : "Не удалось измерить (код " + r + "). Подробности — в audio.log.";
                         }
                     }));
@@ -909,20 +878,82 @@ namespace VolumeGuard
         public void SyncFromSettings()
         {
             onSw.Checked = s.ProcOn;
-            SyncMode();
-            SyncAuto();
+            SyncParams();
+            SyncProfiles();
         }
 
-        void SyncAuto()
+        const string BaseProfileInfo = "Действуют, когда не запущена игра со своими настройками.";
+        const string AddProfileItem = "Добавить игру…";
+
+        /// The list of profiles, with the one in force selected.
+        void SyncProfiles()
         {
-            bool known = s.ProcAutoApp.Length > 0;
-            // the game is the one last sent here with the button above
-            autoSw.Text = known
-                ? "Включать, пока запущена " + Short(s.ProcAutoTitle.Length > 0 ? s.ProcAutoTitle : s.ProcAutoApp, 22)
-                : "Включать при запуске игры";
-            autoSw.FitWidth();
-            autoSw.Checked = known && s.ProcAuto;
-            autoSw.Enabled = proc.Available && known;
+            bool before = filling;
+            filling = true;
+            try
+            {
+                profileBox.Items.Clear();
+                profileBox.Items.Add("Общие");
+                foreach (var g in s.Games) profileBox.Items.Add(g.Name);
+                profileBox.Items.Add(AddProfileItem);
+                profileBox.SelectedIndex = s.ActiveGame == null ? 0 : 1 + s.Games.IndexOf(s.ActiveGame);
+            }
+            finally { filling = before; }
+            var a = s.ActiveGame;
+            autoSw.Visible = removeLink.Visible = a != null;
+            profileInfo.Visible = a == null;
+            if (a != null) autoSw.Checked = a.Auto;
+        }
+
+        /// A profile chosen here is in force at once (that is how it is tuned by ear), until the window closes or a
+        /// game starts or exits.
+        void OnProfileChosen()
+        {
+            if (filling) return;
+            int i = profileBox.SelectedIndex;
+            if (i > s.Games.Count)
+            {
+                SyncProfiles();          // back to the one in force while the menu is open
+                BeginInvoke(new Action(ShowAddMenu));
+                return;
+            }
+            UseProfile(i <= 0 ? null : s.Games[i - 1]);
+        }
+
+        void UseProfile(GameProfile g)
+        {
+            s.ActiveGame = g;
+            proc.SendParams();
+            SyncFromSettings();
+        }
+
+        /// Apps that play sound now and have no settings of their own yet.
+        void ShowAddMenu()
+        {
+            var menu = Theme.Menu();
+            menu.Closed += delegate { BeginInvoke(new Action(menu.Dispose)); };
+            var seen = new HashSet<string>();
+            foreach (var a in proc.ListApps())
+            {
+                var app = a;
+                if (s.FindGame(app.Exe) != null || !seen.Add(app.Exe)) continue;
+                menu.Items.Add(Short(app.Title, 40), null, delegate { UseProfile(s.AddGame(app.Exe, app.Title)); });
+            }
+            if (menu.Items.Count == 0)
+                menu.Items.Add(new ToolStripMenuItem("Запустите игру: когда в ней будет звук, она появится здесь") { Enabled = false });
+            menu.Show(profileBox, new Point(0, profileBox.Height));
+        }
+
+        void RemoveProfile()
+        {
+            var g = s.ActiveGame;
+            if (g == null) return;
+            if (MessageBox.Show(this, "Удалить настройки для «" + g.Name + "»? Для неё снова будут действовать общие.", "VolumeGuard",
+                                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            s.ProcOnByGame = false;   // the game may still play into the cable: do not leave it silent
+            s.RemoveGame(g);
+            proc.SendParams();
+            SyncFromSettings();
         }
 
         static string Short(string title, int max = 28)
@@ -932,7 +963,7 @@ namespace VolumeGuard
 
         void ShowRouteMenu()
         {
-            var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
+            var menu = Theme.Menu(true);
             menu.Closed += delegate { BeginInvoke(new Action(menu.Dispose)); };
             var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var d in devices) names[d.Id] = d.Name;
@@ -940,14 +971,14 @@ namespace VolumeGuard
             if (!names.TryGetValue(s.ProcSource, out srcName)) srcName = "";
             List<AudioApp> apps = proc.ListApps();
             if (apps.Count == 0)
-                menu.Items.Add(new ToolStripMenuItem("Сейчас ни одно приложение не выводит звук — запустите игру") { Enabled = false });
+                menu.Items.Add(new ToolStripMenuItem("Сейчас ни одно приложение не выводит звук. Запустите игру") { Enabled = false });
             foreach (var a in apps)
             {
                 var app = a;
                 string now;
                 if (!names.TryGetValue(app.DeviceId, out now)) now = "?";
                 bool here = app.DeviceId == s.ProcSource && s.ProcSource.Length > 0;
-                var item = new ToolStripMenuItem(Short(app.Title) + "   — играет в " + Short(now)) { Checked = here };
+                var item = new ToolStripMenuItem(Short(app.Title) + ", играет в " + Short(now)) { Checked = here };
                 var to = new ToolStripMenuItem(srcName.Length > 0 ? "Направить в «" + Short(srcName) + "» (обработка)" : "Сначала выберите, куда играет игра")
                 {
                     Enabled = srcName.Length > 0 && s.ProcSource != s.ProcOutput
@@ -984,7 +1015,7 @@ namespace VolumeGuard
             if (toSource)
             {
                 string before = proc.AppRoute(app.Pid);
-                if (before != s.ProcSource) { s.ProcPrevRoute[app.Exe] = before; s.Dirty = true; }
+                if (before != s.ProcSource) { lock (s.Sync) s.ProcPrevRoute[app.Exe] = before; s.Dirty = true; }
             }
             int r = proc.RouteApp(app.Pid, deviceId);
             if (r != 0)
@@ -998,33 +1029,31 @@ namespace VolumeGuard
             if (!toSource)
             {
                 routeInfo.Text = Short(app.Title) + (deviceId.Length == 0 ? " снова играет в устройство по умолчанию." : " снова играет в «" + Short(deviceName) + "».");
-                if (s.ProcAutoApp == app.Exe && s.ProcOn)
+                var old = s.FindGame(app.Exe);
+                if (old != null)
                 {
-                    // the game no longer goes through the processing: switch it off, and do not switch it on for this game
-                    s.ProcAuto = false;
-                    s.ProcOn = false;
+                    // the game no longer goes through the processing: do not switch it on for this game, and switch it
+                    // off if it runs with this game's settings
+                    old.Auto = false;
                     s.Dirty = true;
-                    onSw.Checked = false;
-                    proc.Apply();
-                    SyncAuto();
-                    routeInfo.Text += " Обработка выключена.";
+                    if (s.ProcOn && ReferenceEquals(s.ActiveGame, old))
+                    {
+                        s.SetProcOn(false);
+                        proc.Apply();
+                        routeInfo.Text += " Обработка выключена.";
+                    }
+                    SyncFromSettings();
                 }
                 return;
             }
-            routeInfo.Text = Short(app.Title) + " теперь играет в «" + Short(deviceName) + "». Если звук не переключился — перезапустите игру. " +
-                             "Вернуть как было — в этом же меню.";
-            s.ProcAutoApp = app.Exe;
-            s.ProcAutoTitle = app.Title;
-            s.ProcAuto = true;
-            s.Dirty = true;
+            routeInfo.Text = Short(app.Title, 22) + " теперь играет в кабель. Звук не переключился? Перезапустите игру. Вернуть как было можно в этом же меню.";
+            var g = s.AddGame(app.Exe, app.Title);
+            g.Auto = true;
+            s.ActiveGame = g;
             // the game now plays into a device nobody listens to: without the processing it would be silent
-            if (!s.ProcOn)
-            {
-                s.ProcOn = true;
-                onSw.Checked = true;
-                proc.Apply();
-            }
-            SyncAuto();
+            if (!s.ProcOn) { s.ProcOn = s.ProcOnByGame = true; proc.Apply(); }
+            else proc.SendParams();
+            SyncFromSettings();
         }
 
         void OnTick()
@@ -1035,9 +1064,9 @@ namespace VolumeGuard
             var st = proc.Status();
             bool problem;
             string text = proc.Describe(st, out problem);
-            if (st.State == VgNative.StateRunning && st.Underruns > 0) text += " · пропусков: " + st.Underruns;
+            if (st.State == VgNative.StateRunning && st.Underruns > 0) text += ", пропусков " + st.Underruns;
             if (status.Text != text) status.Text = text;
-            status.ForeColor = problem ? Theme.Warn : (st.State == VgNative.StateRunning ? Theme.Meter : Theme.Sub);
+            status.ForeColor = problem ? Theme.Warn : (st.State == VgNative.StateRunning ? Theme.Text : Theme.Sub);
             if (st.State == VgNative.StateRunning || st.State == VgNative.StateBuffering)
                 meter.Push(st.InPeakDb, st.OutPeakDb, st.ReductionDb, dt);
             else meter.Clear();
@@ -1048,7 +1077,7 @@ namespace VolumeGuard
             base.OnVisibleChanged(e);
             if (Visible)
             {
-                onSw.Checked = s.ProcOn;
+                SyncFromSettings();
                 FillDevices();
                 lastPoll = DateTime.UtcNow;
                 OnTick();
@@ -1063,6 +1092,7 @@ namespace VolumeGuard
             {
                 e.Cancel = true;
                 Hide();
+                if (WindowClosed != null) WindowClosed();
                 return;
             }
             timer.Stop();

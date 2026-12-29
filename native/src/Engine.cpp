@@ -12,6 +12,7 @@
 #include "vgaudio.h"
 
 #include "Bridge.hpp"
+#include "LatencyProbe.hpp"
 #include "Processor.hpp"
 
 #include <windows.h>
@@ -34,6 +35,7 @@
 #include <vector>
 
 static_assert(sizeof(vg_status) == 56, "VolumeGuard.exe (Processing.cs, VgStatus) expects this layout");
+static_assert(sizeof(vg_latency) == 28, "VolumeGuard.exe (Processing.cs, VgLatency) expects this layout");
 
 namespace {
 
@@ -408,9 +410,9 @@ public:
         s.lookaheadMs = lookaheadMs_.load();
     }
 
-    /// Measures the real delay of the running processing: plays short beeps into the source device and
-    /// finds them in what the output device plays (its loopback), both on the QPC clock. Blocks ~2.5 s.
-    int measure(float* ms, int* valid)
+    /// Measures the real delay of the running processing, by the places it comes from (LatencyProbe.hpp): plays
+    /// short beeps into the source and the output device and listens to both. Blocks ~4 s.
+    int measure(vga::LatencyParts& parts)
     {
         EnterCriticalSection(&lock_);
         const bool running = thread_ != nullptr && state_.load() == VG_STATE_RUNNING;
@@ -418,7 +420,10 @@ public:
         LeaveCriticalSection(&lock_);
         if (!running) return fail(VG_ERR_ARGS, "measure: the processing is not running");
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        const int r = measureOn(src, out, ms, valid);
+        const int priority = GetThreadPriority(GetCurrentThread());
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);   // it only sleeps and copies: look on time
+        const int r = measureOn(src, out, parts);
+        SetThreadPriority(GetCurrentThread(), priority);
         if (SUCCEEDED(co)) CoUninitialize();
         return r;
     }
@@ -919,7 +924,111 @@ private:
         return true;
     }
 
-    int measureOn(const std::wstring& srcId, const std::wstring& outId, float* ms, int* valid)
+    /// Plays silence with beeps in it into one device (latency measurement).
+    struct BeepPlayer
+    {
+        Com<IAudioClient> client;
+        Com<IAudioRenderClient> render;
+        Com<IAudioClock> clock;
+        CoTaskFormat mix;
+        vga::SampleFormat fmt;
+        double rate = 48000.0, hz = 2000.0;
+        UINT32 bufFrames = 0;
+        UINT64 clockFreq = 0, written = 0;
+        std::vector<float> x;
+        std::vector<double> heldMs;     // what the driver holds after Windows, seen at each look
+
+        bool open(IMMDevice* dev, double toneHz)
+        {
+            hz = toneHz;
+            UINT32 period = 0;
+            bool low = false;
+            if (FAILED(dev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, client.putVoid())) || FAILED(client->GetMixFormat(&mix.p))
+                || !parseFormat(mix.p, fmt)
+                || FAILED(openStream(dev, 0, 2000000, mix.p, false, client, period, low))
+                || FAILED(client->GetBufferSize(&bufFrames))
+                || FAILED(client->GetService(kIID_IAudioRenderClient, render.putVoid()))
+                || FAILED(client->GetService(kIID_IAudioClock, clock.putVoid())))
+                return false;
+            rate = mix.p->nSamplesPerSec;
+            clock->GetFrequency(&clockFreq);
+            return clockFreq != 0;
+        }
+
+        /// Keeps ~30 ms queued. With a beep due, puts it at the start of what it adds; true when it did.
+        bool feed(bool due, vga::SentBeep& sent)
+        {
+            UINT32 pad = 0;
+            if (FAILED(client->GetCurrentPadding(&pad))) return false;
+            const double now = nowSec();
+            UINT64 pos = 0, qpc = 0;
+            const bool known = SUCCEEDED(clock->GetPosition(&pos, &qpc)) && pos > 0;
+            const double ahead = known ? (double)written - (double)pos * rate / (double)clockFreq : 0.0;   // not played yet
+            if (known) heldMs.push_back(1000.0 * std::max(0.0, ahead - (double)pad) / rate);
+            const UINT32 want = (UINT32)(rate * 0.03), beep = (UINT32)(rate * vga::kBeepSec);
+            if (pad >= want || pad >= bufFrames) return false;
+            const UINT32 n = std::min(want - pad, bufFrames - pad);
+            const bool put = due && n >= beep && known;
+            x.assign(n, 0.0f);
+            if (put)
+            {
+                for (UINT32 i = 0; i < beep; ++i) x[i] = 0.5f * (float)std::sin(2.0 * 3.14159265358979 * hz * i / rate);
+                sent.mixAt = now + (double)pad / rate;
+                sent.clockAt = (double)qpc * 1e-7 + ahead / rate;
+            }
+            BYTE* d = nullptr;
+            if (FAILED(render->GetBuffer(n, &d))) return false;
+            vga::fromStereo(x.data(), x.data(), n, fmt, d);
+            render->ReleaseBuffer(n, 0);
+            written += n;
+            return put;
+        }
+    };
+
+    /// Records what one device plays (loopback), with the time each packet reached us.
+    struct LoopRecorder
+    {
+        Com<IAudioClient> client;
+        Com<IAudioCaptureClient> capture;
+        CoTaskFormat mix;
+        vga::SampleFormat fmt;
+        vga::ProbeTrack track;
+        std::vector<float> lr;
+
+        bool open(IMMDevice* dev, double seconds)
+        {
+            UINT32 period = 0;
+            bool low = false;
+            if (FAILED(dev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, client.putVoid())) || FAILED(client->GetMixFormat(&mix.p))
+                || !parseFormat(mix.p, fmt)
+                || FAILED(openStream(dev, AUDCLNT_STREAMFLAGS_LOOPBACK, 5000000, mix.p, false, client, period, low))
+                || FAILED(client->GetService(kIID_IAudioCaptureClient, capture.putVoid())))
+                return false;
+            track.prepare(mix.p->nSamplesPerSec, seconds);
+            return true;
+        }
+
+        void take()
+        {
+            const double now = nowSec();
+            for (;;)
+            {
+                UINT32 next = 0, frames = 0;
+                if (FAILED(capture->GetNextPacketSize(&next)) || next == 0) return;
+                BYTE* d = nullptr;
+                DWORD flags = 0;
+                UINT64 qpc = 0;
+                if (FAILED(capture->GetBuffer(&d, &frames, &flags, nullptr, &qpc))) return;
+                if (lr.size() < (size_t)frames * 2) lr.resize((size_t)frames * 2);
+                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !d) std::fill(lr.begin(), lr.begin() + (size_t)frames * 2, 0.0f);
+                else vga::toStereo(d, frames, fmt, lr.data());
+                track.add(lr.data(), frames, now, (double)qpc * 1e-7);
+                capture->ReleaseBuffer(frames);
+            }
+        }
+    };
+
+    int measureOn(const std::wstring& srcId, const std::wstring& outId, vga::LatencyParts& parts)
     {
         Com<IMMDeviceEnumerator> en;
         Com<IMMDevice> srcDev, outDev;
@@ -927,148 +1036,46 @@ private:
         if (FAILED(hr) || FAILED(en->GetDevice(srcId.c_str(), srcDev.put()))) return fail(VG_ERR_SOURCE, "measure: source device");
         if (FAILED(en->GetDevice(outId.c_str(), outDev.put()))) return fail(VG_ERR_OUTPUT, "measure: output device");
 
-        // a beep player on the source device (where the game plays) and a recorder of what the headphones play
-        CoTaskFormat pf, cf;
-        Com<IAudioClient> player, recorder;
-        Com<IAudioRenderClient> play;
-        Com<IAudioCaptureClient> rec;
-        Com<IAudioClock> clock;
-        vga::SampleFormat pFmt, cFmt;
-        UINT32 pPeriod = 0, cPeriod = 0, pFrames = 0;
-        bool low = false;
-        if (FAILED(srcDev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, player.putVoid())) || FAILED(player->GetMixFormat(&pf.p))
-            || !parseFormat(pf.p, pFmt)
-            || FAILED(openStream(srcDev.p, 0, 2000000, pf.p, false, player, pPeriod, low))
-            || FAILED(player->GetBufferSize(&pFrames))
-            || FAILED(player->GetService(kIID_IAudioRenderClient, play.putVoid()))
-            || FAILED(player->GetService(kIID_IAudioClock, clock.putVoid())))
-            return fail(VG_ERR_SOURCE, "measure: could not play into the source device");
-        if (FAILED(outDev->Activate(kIID_IAudioClient, CLSCTX_ALL, nullptr, recorder.putVoid())) || FAILED(recorder->GetMixFormat(&cf.p))
-            || !parseFormat(cf.p, cFmt)
-            || FAILED(openStream(outDev.p, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, cf.p, false, recorder, cPeriod, low))
-            || FAILED(recorder->GetService(kIID_IAudioCaptureClient, rec.putVoid())))
-            return fail(VG_ERR_OUTPUT, "measure: could not record the output device");
+        const int kPath = 5, kDirect = 3;       // beeps through the processing; straight into the output
+        const double kFirst = 0.3, kGap = 0.6, kMax = 0.44, kSeconds = kFirst + kPath * kGap + 0.2;
+        BeepPlayer path, direct;
+        LoopRecorder src, out;
+        if (!path.open(srcDev.p, vga::kPathHz)) return fail(VG_ERR_SOURCE, "measure: could not play into the source device");
+        if (!src.open(srcDev.p, kSeconds + 1.0)) return fail(VG_ERR_SOURCE, "measure: could not record the source device");
+        if (!direct.open(outDev.p, vga::kDirectHz)) return fail(VG_ERR_OUTPUT, "measure: could not play into the output device");
+        if (!out.open(outDev.p, kSeconds + 1.0)) return fail(VG_ERR_OUTPUT, "measure: could not record the output device");
 
-        const double pRate = pf.p->nSamplesPerSec, cRate = cf.p->nSamplesPerSec;
-        UINT64 clockFreq = 0;
-        clock->GetFrequency(&clockFreq);
-        if (clockFreq == 0) return fail(VG_ERR_SYSTEM, "measure: no device clock");
-
-        const int kBeeps = 5;
-        const double kGap = 0.4;                                     // s between beeps
-        const int beepFrames = (int)(pRate * 0.004);                 // 4 ms of 2 kHz at -6 dBFS
-        std::vector<double> beepAt;                                  // when each beep starts playing (s, QPC)
-        std::vector<float> lr, l(4096), r(4096);
-        std::vector<float> recLevel;                                 // what the output played (L+R)/2 per frame
-        std::vector<double> recTime;                                 // ... and when (s, QPC)
-        recLevel.reserve((size_t)(cRate * 3.0));
-        recTime.reserve((size_t)(cRate * 3.0));
-
-        recorder->Start();
-        player->Start();
+        std::vector<vga::SentBeep> sentPath, sentDirect;
+        src.client->Start();
+        out.client->Start();
+        path.client->Start();
+        direct.client->Start();
         const double t0 = nowSec();
-        UINT64 written = 0;
-        int beepsSent = 0;
-        const double qpcScale = 1e-7;                                // GetBuffer / GetPosition QPC values: 100 ns
-        while (nowSec() - t0 < 0.3 + kBeeps * kGap + 0.4)
+        for (double el = 0.0; el < kSeconds; el = nowSec() - t0)
         {
-            Sleep(2);
-            // keep ~30 ms queued in the player; put a beep in at its time
-            UINT32 pad = 0;
-            if (SUCCEEDED(player->GetCurrentPadding(&pad)))
-            {
-                const UINT32 want = (UINT32)(pRate * 0.03);
-                if (pad < want)
-                {
-                    const UINT32 n = std::min<UINT32>(std::min(want - pad, pFrames - pad), (UINT32)l.size());
-                    std::fill(l.begin(), l.begin() + n, 0.0f);
-                    std::fill(r.begin(), r.begin() + n, 0.0f);
-                    const double el = nowSec() - t0;
-                    if (beepsSent < kBeeps && el > 0.3 + beepsSent * kGap && (int)n >= beepFrames)
-                    {
-                        for (int i = 0; i < beepFrames; ++i)
-                            l[i] = r[i] = 0.5f * (float)std::sin(2.0 * 3.14159265358979 * 2000.0 * i / pRate);
-                        // the device position tells when frame `written` will play
-                        UINT64 pos = 0, qpc = 0;
-                        if (SUCCEEDED(clock->GetPosition(&pos, &qpc)))
-                        {
-                            const double posFrames = (double)pos * pRate / (double)clockFreq;
-                            beepAt.push_back(qpc * qpcScale + ((double)written - posFrames) / pRate);
-                        }
-                        ++beepsSent;
-                    }
-                    BYTE* d = nullptr;
-                    if (SUCCEEDED(play->GetBuffer(n, &d)))
-                    {
-                        vga::fromStereo(l.data(), r.data(), n, pFmt, d);
-                        play->ReleaseBuffer(n, 0);
-                        written += n;
-                    }
-                }
-            }
-            // everything the headphones played since the last look
-            for (;;)
-            {
-                UINT32 next = 0;
-                if (FAILED(rec->GetNextPacketSize(&next)) || next == 0) break;
-                BYTE* d = nullptr;
-                UINT32 frames = 0;
-                DWORD flags = 0;
-                UINT64 qpc = 0;
-                if (FAILED(rec->GetBuffer(&d, &frames, &flags, nullptr, &qpc))) break;
-                if (lr.size() < (size_t)frames * 2) lr.resize((size_t)frames * 2);
-                if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !d) std::fill(lr.begin(), lr.begin() + (size_t)frames * 2, 0.0f);
-                else vga::toStereo(d, frames, cFmt, lr.data());
-                for (UINT32 i = 0; i < frames; ++i)
-                {
-                    recLevel.push_back(0.5f * (lr[2 * i] + lr[2 * i + 1]));
-                    recTime.push_back(qpc * qpcScale + i / cRate);
-                }
-                rec->ReleaseBuffer(frames);
-            }
+            Sleep(1);
+            vga::SentBeep b;
+            const int kp = (int)sentPath.size(), kd = (int)sentDirect.size();
+            if (path.feed(kp < kPath && el > kFirst + kp * kGap, b)) sentPath.push_back(b);
+            if (direct.feed(kd < kDirect && el > kFirst + (kd + 0.5) * kGap, b)) sentDirect.push_back(b);
+            src.take();
+            out.take();
         }
-        player->Stop();
-        recorder->Stop();
+        path.client->Stop();
+        direct.client->Stop();
+        src.client->Stop();
+        out.client->Stop();
 
-        // Each beep: where the recording matches a 4 ms 2 kHz tone best (correlation with the tone, whatever its
-        // phase), within 300 ms after it was played. It must stand out from the same measure just before
-        // (the game's own sound): a matched filter finds the beep under loud game sound, a level threshold did not.
-        const int N = std::max(16, (int)(cRate * 0.004));
-        std::vector<float> cs((size_t)N), sn((size_t)N);
-        for (int k = 0; k < N; ++k)
+        parts = vga::analyseBeeps(src.track, out.track, sentPath, sentDirect, vga::medianOf(direct.heldMs), kMax);
+        if (parts.heard < 3)
         {
-            cs[(size_t)k] = (float)std::cos(2.0 * 3.14159265358979 * 2000.0 * k / cRate);
-            sn[(size_t)k] = (float)std::sin(2.0 * 3.14159265358979 * 2000.0 * k / cRate);
-        }
-        auto match = [&](size_t i) {
-            double re = 0.0, im = 0.0;
-            for (int k = 0; k < N; ++k) { re += recLevel[i + (size_t)k] * cs[(size_t)k]; im += recLevel[i + (size_t)k] * sn[(size_t)k]; }
-            return std::sqrt(re * re + im * im) * 2.0 / N;   // ≈ the amplitude of a 2 kHz tone filling the window
-        };
-        std::vector<double> found;
-        size_t from = 0;
-        for (double at : beepAt)
-        {
-            while (from < recTime.size() && recTime[from] < at - 0.15) ++from;
-            double before = 0.0, best = 0.0;
-            size_t i = from, bestAt = 0;
-            for (; i + (size_t)N < recTime.size() && recTime[i] < at - 0.005; i += 4) before = std::max(before, match(i));
-            for (; i + (size_t)N < recTime.size() && recTime[i] < at + 0.3; ++i)
-            {
-                const double m = match(i);
-                if (m > best) { best = m; bestAt = i; }
-            }
-            if (best > 0.01 && best > 3.0 * before) found.push_back(1000.0 * (recTime[bestAt] - at));
-        }
-        *valid = (int)found.size();
-        if (found.size() < 3)
-        {
-            logLine("measure: heard %d of %d beeps", (int)found.size(), (int)beepAt.size());
+            logLine("measure: heard %d of %d beeps", parts.heard, (int)sentPath.size());
             return fail(VG_ERR_TIMEOUT, "measure: the beeps did not come through (too loud around, or bypassed)");
         }
-        std::sort(found.begin(), found.end());
-        *ms = (float)found[found.size() / 2];
-        logLine("measure: real delay %.1f ms (median of %d beeps, %.1f..%.1f)", *ms, (int)found.size(), found.front(), found.back());
+        logLine("measure: real delay %.1f ms = cable %.1f + VolumeGuard %.1f + output driver %.1f (%d beeps); own lag %.1f ms, subtracted; "
+                "calculated %.1f ms; source driver holds %.1f ms; by the devices' clocks, as before 2.8.8: %.1f ms",
+                parts.total(), parts.cable, parts.program, parts.device, parts.heard, parts.self,
+                (double)latencyMs_.load(), vga::medianOf(path.heldMs), parts.byClocks);
         return VG_OK;
     }
 
@@ -1443,12 +1450,19 @@ VG_API int vg_get_status(vg_status* status, int size)
 
 VG_API int vg_last_error(wchar_t* buffer, int capacity) { return gEngine->lastError(buffer, capacity); }
 
-VG_API int vg_measure_latency(float* ms, int* beepsHeard)
+VG_API int vg_measure_latency(vg_latency* latency, int size)
 {
-    if (!ms || !beepsHeard) return VG_ERR_ARGS;
-    *ms = 0.0f;
-    *beepsHeard = 0;
-    return gEngine->measure(ms, beepsHeard);
+    if (!latency || size < (int)sizeof(vg_latency)) return VG_ERR_ARGS;
+    vga::LatencyParts p;
+    const int r = gEngine->measure(p);
+    latency->totalMs = (float)p.total();
+    latency->cableMs = (float)p.cable;
+    latency->programMs = (float)p.program;
+    latency->deviceMs = (float)p.device;
+    latency->selfMs = (float)p.self;
+    latency->clockMs = (float)p.byClocks;
+    latency->beepsHeard = p.heard;
+    return r;
 }
 
 } // extern "C"

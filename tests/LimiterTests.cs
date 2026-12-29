@@ -1,7 +1,7 @@
 // Offline tests for the app's limiter (Limiter.Step, as the audio thread runs it every 2 ms) and for reading
 // settings.txt. Built and run by CI on Windows:
 //   csc /main:VolumeGuard.Tests.TestProgram /out:LimiterTests.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll
-//       /r:System.Core.dll src\*.cs tests\LimiterTests.cs
+//       /r:System.Core.dll /r:System.IO.Compression.dll src\*.cs tests\LimiterTests.cs
 // and with Mono: mcs -main:VolumeGuard.Tests.TestProgram ... (same files).
 using System;
 using System.Collections.Generic;
@@ -40,8 +40,8 @@ namespace VolumeGuard.Tests
                 const double dt = 0.002;
                 float decay = (float)Math.Exp(-dt / Limiter.EnvSec(Speed));
                 float rel = 1f - (float)Math.Exp(-dt / Limiter.ReturnSec(Speed));
-                float msCoef = 1f - (float)Math.Exp(-dt / Limiter.LevelSec(Mode));
-                float msRise = 1f - (float)Math.Exp(-dt / Limiter.RiseSec(Mode));
+                float msCoef = 1f - (float)Math.Exp(-dt / Limiter.LoudnessSec);
+                float msRise = 1f - (float)Math.Exp(-dt / Limiter.RiseSec);
                 double mem = Limiter.MemorySec(Memory);
                 float holdDecay = mem > 0 ? (float)Math.Exp(-dt / mem) : 1f;
                 double att = Limiter.AttackSec(Mode);
@@ -62,6 +62,86 @@ namespace VolumeGuard.Tests
         }
 
         static float Amb = Lin(-30f), Shot = Lin(-2f), Ad = Lin(-6f);
+
+        static byte[] Zip(params string[] nameAndText)
+        {
+            var ms = new System.IO.MemoryStream();
+            using (var z = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true))
+                for (int i = 0; i < nameAndText.Length; i += 2)
+                    using (var w = new System.IO.StreamWriter(z.CreateEntry(nameAndText[i]).Open())) w.Write(nameAndText[i + 1]);
+            return ms.ToArray();
+        }
+
+        static bool Refused(Action a)
+        {
+            try { a(); return false; } catch (Updater.UpdateException) { return true; }
+        }
+
+        /// 14. Installing an update (2.8.8): unpacking, swapping the files with the old ones kept, undoing a failure.
+        static void UpdaterTests()
+        {
+            Func<string, string, string> P = System.IO.Path.Combine;
+            string root = P(System.IO.Path.GetTempPath(), "vg-update-" + Guid.NewGuid().ToString("N"));
+            string app = P(root, "app"), files = P(root, "files");
+            Func<string, string> read = f => System.IO.File.Exists(P(app, f)) ? System.IO.File.ReadAllText(P(app, f)) : null;
+            Action reset = () =>
+            {
+                if (System.IO.Directory.Exists(root)) System.IO.Directory.Delete(root, true);
+                System.IO.Directory.CreateDirectory(P(app, "VBCABLE"));
+                System.IO.File.WriteAllText(P(app, "My Guard.exe"), "old exe");
+                System.IO.File.WriteAllText(P(app, "vgaudio.dll"), "old dll");
+                System.IO.File.WriteAllText(P(P(app, "VBCABLE"), "setup.exe"), "cable");
+                System.IO.File.WriteAllText(P(app, "notes.txt"), "the user's");
+            };
+            var good = Zip("VolumeGuard/VolumeGuard.exe", "new exe", "VolumeGuard\\vgaudio.dll", "new dll", "VolumeGuard/VBCABLE/setup.exe", "cable", "VolumeGuard/LICENSE", "MIT");
+            try
+            {
+                reset();
+                Updater.Extract(new System.IO.MemoryStream(good), files);
+                int n = Updater.Install(files, app, "My Guard.exe");
+                Check(n == 3 && read("My Guard.exe") == "new exe" && read("vgaudio.dll") == "new dll" && read("LICENSE") == "MIT", "update: the new files are in place, " + n + " changed");
+                Check(read("My Guard.exe.vgold") == "old exe" && read("vgaudio.dll.vgold") == "old dll" && read("VolumeGuard.exe") == null, "update: the old ones are kept beside, a renamed exe keeps its name");
+                Check(read("notes.txt") == "the user's" && !System.IO.File.Exists(P(P(app, "VBCABLE"), "setup.exe.vgold")), "update: other and unchanged files are left alone");
+                Check(Updater.CleanUp(app) && read("vgaudio.dll.vgold") == null && read("vgaudio.dll") == "new dll", "update: the new version removes the old files");
+
+                // a file that cannot be replaced: everything goes back
+                reset();
+                Updater.Extract(new System.IO.MemoryStream(good), files);
+                System.IO.File.WriteAllText(P(files, "zzz"), "x");
+                System.IO.Directory.CreateDirectory(P(app, "zzz"));      // a folder is in the way
+                Check(Refused(() => Updater.Install(files, app, "My Guard.exe")), "update: a failure is reported");
+                Check(read("My Guard.exe") == "old exe" && read("vgaudio.dll") == "old dll" && read("LICENSE") == null && read("vgaudio.dll.vgold") == null, "update: after a failure the old version is whole");
+
+                foreach (var bad in new[] { "VolumeGuard/../../evil.exe", "evil.exe", "VolumeGuard/C:/evil.exe", "VolumeGuard//evil.exe" })
+                {
+                    reset();
+                    var z = Zip("VolumeGuard/VolumeGuard.exe", "e", "VolumeGuard/vgaudio.dll", "d", bad, "evil");
+                    Check(Refused(() => Updater.Extract(new System.IO.MemoryStream(z), files)), "update: the entry " + bad + " must be refused");
+                    Check(System.IO.Directory.GetFiles(System.IO.Path.GetDirectoryName(root), "evil.exe").Length == 0 && !System.IO.File.Exists(P(root, "evil.exe")), "update: nothing written outside for " + bad);
+                }
+                reset();
+                Check(Refused(() => Updater.Extract(new System.IO.MemoryStream(Zip("VolumeGuard/VolumeGuard.exe", "e")), files)), "update: an archive without the DLL is refused");
+
+                Check(Updater.UpdatedFrom(new[] { "--updated", "1234", "--tray" }) == 1234 && Updater.UpdatedFrom(new[] { "--tray" }) == 0 &&
+                      Updater.UpdatedFrom(new[] { "--updated" }) == 0 && Updater.UpdatedFrom(new[] { "--updated", "x" }) == 0, "update: restart arguments");
+                Check(Updater.RestartArguments(77, true) == "--updated 77 --tray", "update: restart arguments are written");
+            }
+            finally { try { System.IO.Directory.Delete(root, true); } catch { } }
+
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT) return;
+            // on Windows: the list of running programs, and the reason the swap renames: a running exe can be renamed
+            var names = RunningPrograms.Names();
+            string self = System.IO.Path.GetFileNameWithoutExtension(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName).ToLowerInvariant();
+            Check(names != null && names.Contains(self), "running programs must include this one (" + self + ")");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < 20; i++) RunningPrograms.Names();
+            Notice("Running programs", (names == null ? 0 : names.Count) + " names, " + (sw.Elapsed.TotalMilliseconds / 20).ToString("0.00") + " ms per look (once a second)");
+            string exe = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            System.IO.File.Move(exe, exe + ".vgold");
+            System.IO.File.Copy(exe + ".vgold", exe);
+            Check(System.IO.File.Exists(exe), "a running exe is renamed and a new one takes its name");
+            Notice("Update", "a running exe was renamed and replaced");
+        }
 
         static void Main()
         {
@@ -106,6 +186,19 @@ namespace VolumeGuard.Tests
                 Check(Math.Abs(s.Gain - before) < 0.01f, "silence: volume changed from " + before + " to " + s.Gain);
             }
 
+            // 3b. …but a scene that is only quiet is not a pause (2.8.8): after a full-scale shot the volume comes back
+            //     even when what follows is a faint hum. Until 2.8.7 anything under −50 dB froze it for good.
+            foreach (float quiet in new[] { -45f, -55f, -65f, -75f })
+                for (int mode = 0; mode < 2; mode++)
+                {
+                    var s = new Sim { Mode = mode, LimitDb = -14f };
+                    s.Run(1.0, t => Amb);
+                    s.Run(0.3, t => 1f);
+                    float down = s.GainDb;
+                    s.Run(2.5, t => Lin(quiet));
+                    Check(down < -7f && s.GainDb > -1.5f, "mode " + mode + ", quiet scene at " + quiet + " dB: " + down + " dB after the shot, still " + s.GainDb + " dB 2.5 s later");
+                }
+
             // 4. Memory of loud sounds: repeated shots every 3 s overshoot less.
             float[] over = new float[3];
             for (int mem = 0; mem < 3; mem++)
@@ -137,45 +230,20 @@ namespace VolumeGuard.Tests
                 Check(ad.GainDb < -5.5f, "loudness: long loud sound should reach ~-6 dB in 2 s, got " + ad.GainDb);
             }
 
-            // 6. Smooth mode: a single shot does not move the volume at all; a long loud sound is lowered within ~3 s,
-            //    and never by a sudden cut (no step bigger than 0.5 dB per 2 ms).
+            // 6. Loudness mode: a loud sound that starts after a calm and goes on (not a single shot): how long it stays
+            //    more than 3 dB over the limit. Before 2.7.3 the average needed ~0.3 s.
             {
-                var s = new Sim { Mode = 2 };
-                s.Run(1.0, t => Amb);
-                s.Run(0.03, t => Shot);
-                s.Run(0.5, t => Amb);
-                Check(s.GainDb > -0.5f, "smooth: single shot changed the volume by " + s.GainDb + " dB");
-                var ad = new Sim { Mode = 2 };
-                ad.Run(1.0, t => Amb);
-                float prev = ad.GainDb, worstStep = 0f;
-                for (int i = 0; i < 1500; i++)
+                var s = new Sim { Mode = 1 };
+                s.Run(2.0, t => Amb);
+                double start = s.T, loudFor = 0;
+                for (int i = 0; i < 1000; i++)
                 {
-                    ad.Run(0.002, t => Ad);
-                    worstStep = Math.Max(worstStep, prev - ad.GainDb);
-                    prev = ad.GainDb;
+                    float before = s.Gain;
+                    s.Run(0.002, t => Ad);
+                    if (DbOf(Ad * before) - s.LimitDb > 3f) loudFor = s.T - start;
                 }
-                Check(ad.GainDb < -3.5f, "smooth: long loud sound should be lowered >= 3.5 dB in 3 s, got " + ad.GainDb);
-                Check(worstStep < 0.5f, "smooth: volume dropped " + worstStep + " dB in one 2 ms step");
-            }
-
-            // 6b. A loud sound that starts after a calm and goes on (not a single shot): how long it stays more than
-            //     3 dB over the limit. Before 2.7.3 the average needed ~0.3 s (loudness) and ~1 s (smooth).
-            {
-                float[] limits = { 0.15f, 0.35f };   // seconds, loudness / smooth (measured: ~0.09 / ~0.31)
-                for (int mode = 1; mode <= 2; mode++)
-                {
-                    var s = new Sim { Mode = mode };
-                    s.Run(2.0, t => Amb);
-                    double start = s.T, loudFor = 0;
-                    for (int i = 0; i < 1000; i++)
-                    {
-                        float before = s.Gain;
-                        s.Run(0.002, t => Ad);
-                        if (DbOf(Ad * before) - s.LimitDb > 3f) loudFor = s.T - start;
-                    }
-                    Check(loudFor < limits[mode - 1], (mode == 1 ? "loudness" : "smooth") + ": a sudden long loud sound stays >3 dB over the limit for " + loudFor.ToString("0.00") + " s");
-                    Console.WriteLine((mode == 1 ? "loudness" : "smooth") + ": sudden loud sound over the limit by >3 dB for " + loudFor.ToString("0.000") + " s");
-                }
+                Check(loudFor < 0.15, "loudness: a sudden long loud sound stays >3 dB over the limit for " + loudFor.ToString("0.00") + " s");
+                Console.WriteLine("loudness: sudden loud sound over the limit by >3 dB for " + loudFor.ToString("0.000") + " s");
             }
 
             // 7. Several streams of one app add up.
@@ -193,7 +261,7 @@ namespace VolumeGuard.Tests
                 var s = new Settings();
                 s.ParseLines(new[]
                 {
-                    "opt|return|NaN", "opt|limitmode|7", "opt|memory|-3",
+                    "opt|schema|2", "opt|return|NaN", "opt|limitmode|-7", "opt|memory|9",
                     "master|Infinity|1|NaN|0",
                     "app|game|Game|NaN|1|-1e30|0|0|NaN",
                     "app|ok|Ok|0.5|1|-18|0|0|0.2",
@@ -202,7 +270,7 @@ namespace VolumeGuard.Tests
                     "proc|1|a|b|x|1e9|NaN|-99",
                 });
                 Check(s.ReturnSpeed == 1, "NaN return speed should give the default, got " + s.ReturnSpeed);
-                Check(s.LimitMode == 2 && s.Memory == 0, "modes should be clamped, got " + s.LimitMode + " / " + s.Memory);
+                Check(s.LimitMode == 0 && s.Memory == 2, "modes should be clamped, got " + s.LimitMode + " / " + s.Memory);
                 Check(s.Master.UserVol == 0.5f && s.Master.LimitDb == -12f, "master: " + s.Master.UserVol + " / " + s.Master.LimitDb);
                 AppModel g;
                 Check(s.Apps.TryGetValue("game", out g) && g.UserVol == 1f && g.LimitDb == Db.MinDb && g.Env == 0f,
@@ -215,28 +283,85 @@ namespace VolumeGuard.Tests
                     Check(!float.IsNaN(a.UserVol) && !float.IsNaN(a.LimitDb) && !float.IsNaN(a.Env), "NaN in " + a.Key);
             }
 
-            // 9. 2.7 settings: hotkeys and the game that switches the processing on.
+            // 9. Settings of older versions (2.8.8 reads them once and writes its own form).
             {
                 var s = new Settings();
-                Check(s.Hotkeys && s.ProcAuto && s.ProcAutoApp == "", "defaults: hotkeys on, auto on, no game");
-                s.ParseLines(new[] { "opt|hotkeys|0", "opt|procauto|1|TslGame|PUBG: BATTLEGROUNDS" });
+                Check(s.Hotkeys && s.Games.Count == 0 && !s.AntiClick && s.Memory == 0 && s.Strength == 1, "defaults: hotkeys on, no games, normal protection");
+                s.ParseLines(new[]
+                {
+                    "opt|anticlick|1", "opt|return|0", "opt|limitmode|0", "opt|memory|1", "opt|hotkeys|0", "opt|procauto|1|TslGame|PUBG: BATTLEGROUNDS",
+                    "proc|0|cable|phones|2|100|-10|3"
+                });
                 Check(!s.Hotkeys, "hotkeys off should load");
-                Check(s.ProcAuto && s.ProcAutoApp == "tslgame" && s.ProcAutoTitle == "PUBG: BATTLEGROUNDS",
-                      "auto game: " + s.ProcAutoApp + " / " + s.ProcAutoTitle);
-                s.ParseLines(new[] { "route|TslGame|{0.0.0.00000000}.{abc}", "route|discord|", "route||x", "route|short" });
+                Check(!s.AntiClick && s.Memory == 0, "anti-click and the 10 s memory were defaults: off once");
+                Check(s.ReturnSpeed == 0 && s.Strength == -1, "a chosen return speed stays: " + s.ReturnSpeed + " / " + s.Strength);
+                Check(s.Games.Count == 1 && s.Games[0].Exe == "tslgame" && s.Games[0].Title == "PUBG: BATTLEGROUNDS" && s.Games[0].Auto, "the auto game gets a profile");
+                var g = s.Games[0].P;
+                Check(g.Mode == 2 && g.Amount == 100f && g.Ceiling == -10f && g.Gain == 3f && !ReferenceEquals(g, s.ProcBase), "…with the settings it had");
+                s.ProcBase.Ceiling = -1f;
+                Check(g.Ceiling == -10f, "the profile is a copy");
+
+                var smooth = new Settings();
+                smooth.ParseLines(new[] { "opt|return|1", "opt|limitmode|2", "opt|memory|2" });
+                Check(smooth.LimitMode == 1 && smooth.ReturnSpeed == 2 && smooth.Memory == 2, "the removed smooth mode becomes loudness, slow return; a 30 s memory was chosen and stays");
+
+                s = new Settings();
+                s.ParseLines(new[] { "route|TslGame|{0.0.0.00000000}.{abc}", "route|discord|", "route||x", "route|short", "opt|procauto|0" });
                 string prev;
                 Check(s.ProcPrevRoute.TryGetValue("tslgame", out prev) && prev == "{0.0.0.00000000}.{abc}", "previous device of the game");
                 Check(s.ProcPrevRoute.TryGetValue("discord", out prev) && prev == "", "previous device \"default\"");
                 Check(s.ProcPrevRoute.Count == 2, "bad route lines must be skipped, got " + s.ProcPrevRoute.Count);
-                s.ParseLines(new[] { "opt|procauto|0" });   // too short: ignored
-                Check(s.ProcAuto && s.ProcAutoApp == "tslgame", "a short procauto line must be ignored");
+                Check(s.Games.Count == 0, "a short procauto line must be ignored");
+            }
+
+            // 9b. Protection strength: each choice is recognised again, any other mix is the user's own.
+            {
+                var s = new Settings();
+                for (int i = 0; i < 3; i++) { s.Strength = i; Check(s.Strength == i, "strength " + i + " reads back as " + s.Strength); }
+                s.Memory = 2;
+                Check(s.Strength == -1, "a changed part makes it the user's own");
+            }
+
+            // 9c. Game profiles: they follow the games, and the processing goes on and off with them.
+            {
+                var s = new Settings { ProcSource = "cable", ProcOutput = "phones" };
+                s.ProcCeiling = -2f;
+                var pubg = s.AddGame("TslGame", "PUBG");
+                Check(pubg.Exe == "tslgame" && pubg.P.Ceiling == -2f && ReferenceEquals(s.AddGame("tslgame", ""), pubg) && pubg.Title == "PUBG", "a new profile copies the settings; one per game");
+                pubg.P.Ceiling = -10f; pubg.P.Mode = 2;
+                var cs = s.AddGame("cs2", "CS 2");
+                cs.Auto = false; cs.P.Ceiling = -6f;
+                var w = new GameWatch(s);
+                Func<string[], GameWatch.Change> run = names => w.Check(new HashSet<string>(names));
+                Check(run(new[] { "explorer" }) == null && s.ProcCeiling == -2f, "no game: nothing happens");
+                var c = run(new[] { "explorer", "tslgame" });
+                Check(c != null && c.TurnOn && c.Started == pubg && s.ProcOn && s.ProcOnByGame && s.ProcCeiling == -10f && s.ProcMode == 2, "the game starts: its settings, processing on");
+                Check(run(new[] { "explorer", "tslgame" }) == null, "still running: nothing new");
+                Check(run(new[] { "tslgame", "cs2" }) == null && s.ActiveGame == pubg, "a second game does not take over");
+                c = run(new[] { "cs2" });
+                Check(c.TurnOff && c.Ended == pubg && !s.ProcOn && s.ProcCeiling == -6f, "the first exits: the second's settings; it has no auto, so off");
+                s.SetProcOn(true);
+                c = run(new[] { "explorer" });
+                Check(!c.TurnOff && s.ProcOn && s.ActiveGame == null && s.ProcCeiling == -2f, "switched on by hand: stays on after the game, with the general settings");
+                c = run(new[] { "tslgame" });
+                Check(!c.TurnOn && c.ParamsChanged && s.ProcOn && !s.ProcOnByGame, "already on: only the settings change");
+                run(new string[0]);
+                s.SetProcOn(false);
+                run(new[] { "tslgame" });
+                s.SetProcOn(false);
+                Check(run(new[] { "tslgame" }) == null && !s.ProcOn, "switched off by hand during the game: stays off");
+                s.ActiveGame = cs;      // looked at in the window
+                Check(w.BackToRunning() && s.ActiveGame == pubg, "the window closes: back to the running game");
+                s.ActiveGame = null;
+                s.RemoveGame(pubg);
+                Check(run(new[] { "tslgame" }) != null && s.ActiveGame == null && s.ProcCeiling == -2f, "a removed profile lets go");
             }
 
             // 10. Update check: the newest app tag wins, the plugin's tags are ignored, 2.8 == 2.8.0.0.
             {
                 string json = "[{\"tag_name\":\"limiter-v9.0.0\"},{\"tag_name\": \"v2.7.3\"},{\"tag_name\":\"v2.10.0\"},{\"tag_name\":\"v2.8\"}]";
                 var v = Updates.NewestIn(json);
-                Check(v != null && v.ToString() == "2.10.0", "newest tag: " + v);
+                Check(v != null && v.Version.ToString() == "2.10.0" && !v.Installable, "newest tag; no archive listed: not installable");
                 Check(Updates.IsNewer(new Version(2, 8), new Version(2, 7, 3, 0)), "2.8 is newer than 2.7.3.0");
                 Check(!Updates.IsNewer(new Version(2, 8), new Version(2, 8, 0, 0)), "2.8 is not newer than 2.8.0.0");
                 Check(!Updates.IsNewer(null, new Version(2, 8)), "no tag: nothing newer");
@@ -246,8 +371,23 @@ namespace VolumeGuard.Tests
                              "{\"tag_name\":\"v2.8.7\",\"draft\":false,\"prerelease\":false}," +
                              "{\"tag_name\":\"v2.8.6\",\"prerelease\": false}]";
                 v = Updates.NewestIn(pre);
-                Check(v != null && v.ToString() == "2.8.7", "a pre-release must be skipped, got " + v);
+                Check(v != null && v.Version.ToString() == "2.8.7", "a pre-release must be skipped, got " + (v == null ? "nothing" : v.Name));
+
+                // the archive of a release, as GitHub's API lists it
+                string hash = new string('a', 63) + "B", url = "https://github.com/qqkillua/VolumeGuard/releases/download/v2.9.0/VolumeGuard.zip";
+                Func<string, string, string> release = (u, digest) =>
+                    "[{\"tag_name\":\"v2.9.0\",\"draft\":false,\"prerelease\":false,\"assets\":[" +
+                    "{\"url\":\"x\",\"id\":1,\"name\":\"notes.txt\",\"size\":5,\"digest\":\"sha256:" + new string('c', 64) + "\",\"browser_download_url\":\"y\"}," +
+                    "{\"url\":\"x\",\"id\":2,\"name\":\"VolumeGuard.zip\",\"label\":null,\"uploader\":{\"login\":\"q\",\"id\":3},\"state\":\"uploaded\",\"size\": 1551132," +
+                    digest + "\"download_count\":3,\"browser_download_url\":\"" + u + "\"}],\"body\":\"text\"},{\"tag_name\":\"v2.8.0\",\"prerelease\":false}]";
+                v = Updates.NewestIn(release(url, "\"digest\":\"sha256:" + hash + "\","));
+                Check(v.Installable && v.Url == url && v.Size == 1551132 && v.Sha256 == hash.ToLowerInvariant() && v.Name == "2.9" && v.Tag == "v2.9.0", "the archive's url, size and hash");
+                Check(!Updates.NewestIn(release(url, "\"digest\":null,")).Installable, "no hash: not installable");
+                Check(!Updates.NewestIn(release("https://evil.example/VolumeGuard.zip", "\"digest\":\"sha256:" + hash + "\",")).Installable, "another address: not installable");
+                Check(!Updates.NewestIn(release(url.Replace("v2.9.0", "v2.8.0"), "\"digest\":\"sha256:" + hash + "\",")).Installable, "another version's archive: not installable");
             }
+
+            UpdaterTests();
 
             // 12. Crash safety (2.8.4): the "we lowered it" mark is raised at once and saved at once, cleared only after
             //     the volume has been back for 10 s; settings.txt is swapped in whole and a damaged one falls back
@@ -288,6 +428,26 @@ namespace VolumeGuard.Tests
                     Check(seen && sw.ElapsedMilliseconds < 500, "the mark must reach the disk at once, took " + sw.ElapsedMilliseconds + " ms");
                     Check(System.IO.File.Exists(bak), "the previous settings stay as settings.bak");
                     Check(!System.IO.File.Exists(main + ".tmp"), "no temporary file left behind");
+
+                    // 2.8.8: profiles are saved; the processing a game switched on is saved as off
+                    {
+                        var r = new Settings { ProcSource = "a", ProcOutput = "b", AntiClick = true, Memory = 1, ProcOn = true, ProcOnByGame = true };
+                        r.ProcBase.Ceiling = -3f;
+                        var gp = r.AddGame("cs2", "Counter|Strike 2");
+                        gp.Auto = false; gp.P.Mode = 0; gp.P.Amount = 70f; gp.P.Ceiling = -12.5f; gp.P.Gain = -4f;
+                        r.ActiveGame = gp;
+                        string keep = System.IO.File.ReadAllText(main);
+                        r.Save();
+                        var l = Settings.Load();
+                        Check(l.AntiClick && l.Memory == 1 && !l.ProcOn && l.ProcCeiling == -3f && l.ActiveGame == null, "2.8.8 settings read back as they were chosen");
+                        Check(l.Games.Count == 1 && l.Games[0].Title == "Counter/Strike 2" && !l.Games[0].Auto && l.Games[0].P.Mode == 0 && l.Games[0].P.Amount == 70f &&
+                              l.Games[0].P.Ceiling == -12.5f && l.Games[0].P.Gain == -4f, "the profile reads back");
+                        r.ProcOnByGame = false;
+                        r.Save();
+                        Check(Settings.Load().ProcOn, "switched on by hand: saved as on");
+                        System.IO.File.WriteAllText(main, keep);
+                        System.IO.File.Copy(main, bak, true);
+                    }
 
                     // a power cut left settings.txt zero-filled / cut short: the previous copy loads
                     long len = new System.IO.FileInfo(main).Length;
@@ -346,7 +506,7 @@ namespace VolumeGuard.Tests
             // 11. Soak: one hour of game-like sound per mode — calm, footsteps, shots, bursts, explosions, silence —
             //     with the user moving the volume and the limit now and then. Nothing may go wrong over time:
             //     the volume stays within 0…user, no NaN, and after each calm stretch it comes back up.
-            for (int mode = 0; mode < 3; mode++)
+            for (int mode = 0; mode < 2; mode++)
             {
                 var rnd = new Random(7 + mode);
                 var s = new Sim { Mode = mode, Memory = 0, LimitDb = -12f };   // memory would hold the volume on purpose
@@ -387,7 +547,7 @@ namespace VolumeGuard.Tests
                     }
                     s.Run(0.1, sound);   // Run throws if the volume ever leaves 0…user or is NaN
                 }
-                Console.WriteLine("soak " + new[] { "peaks", "loudness", "smooth" }[mode] + ": 1 h, " + calms + " calm stretches, " +
+                Console.WriteLine("soak " + new[] { "peaks", "loudness" }[mode] + ": 1 h, " + calms + " calm stretches, " +
                                   notBack + " without coming back (worst " + worstStuck.ToString("0.0") + " dB)");
                 Check(notBack == 0, "soak mode " + mode + ": the volume did not come back after " + notBack + " of " + calms + " calm stretches");
             }

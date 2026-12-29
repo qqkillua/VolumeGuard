@@ -23,7 +23,7 @@ typedef int (*FnError)(wchar_t*, int);
 typedef int (*FnApps)(wchar_t*, int);
 typedef int (*FnRoute)(unsigned int, const wchar_t*);
 typedef int (*FnGetRoute)(unsigned int, wchar_t*, int);
-typedef int (*FnMeasure)(float*, int*);
+typedef int (*FnMeasure)(vg_latency*, int);
 
 int main()
 {
@@ -86,10 +86,9 @@ int main()
 
     // measuring needs the processing running
     {
-        float ms = -1.0f;
-        int heard = -1;
-        CHECK(measure(&ms, &heard) == VG_ERR_ARGS && heard == 0, "vg_measure_latency without the engine running");
-        CHECK(measure(nullptr, nullptr) == VG_ERR_ARGS, "vg_measure_latency(nullptr)");
+        vg_latency lat = {};
+        CHECK(measure(&lat, sizeof lat) == VG_ERR_ARGS && lat.beepsHeard == 0, "vg_measure_latency without the engine running");
+        CHECK(measure(nullptr, 0) == VG_ERR_ARGS && measure(&lat, 4) == VG_ERR_ARGS, "vg_measure_latency with bad arguments");
     }
 
     // argument checks
@@ -121,10 +120,10 @@ int main()
             {
                 if (i == 4)
                 {
-                    float ms = 0.0f;
-                    int heard = 0;
-                    const int m = measure(&ms, &heard);
-                    std::printf("  measured delay: %d, %.1f ms (%d beeps heard)\n", m, ms, heard);
+                    vg_latency lat = {};
+                    const int m = measure(&lat, sizeof lat);
+                    std::printf("  measured delay: %d, %.1f ms = cable %.1f + VolumeGuard %.1f + output driver %.1f; own lag %.1f; by clocks %.1f (%d beeps heard)\n",
+                                m, lat.totalMs, lat.cableMs, lat.programMs, lat.deviceMs, lat.selfMs, lat.clockMs, lat.beepsHeard);
                 }
                 Sleep(500);
                 status(&st, sizeof st);

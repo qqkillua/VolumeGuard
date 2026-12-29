@@ -30,12 +30,14 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -Werror -Isrc -I../plugin/src tests/test_processor.cpp -o test_processor
           g++ -O2 -std=c++17 -Wall -Wextra -Werror -Isrc tests/test_pump.cpp -o test_pump
           g++ -O2 -std=c++17 -Wall -Wextra -Werror -Isrc tests/test_soak.cpp -o test_soak
+          g++ -O2 -std=c++17 -Wall -Wextra -Werror -Isrc tests/test_probe.cpp -o test_probe
           # the processing chain itself (also run by the plugin workflow): no clicks when settings change
           g++ -O2 -std=c++17 -Wall -Wextra -Werror -I../plugin/src ../plugin/tests/test_chain.cpp -o test_chain
           ./test_bridge | tee bridge.txt
           ./test_processor
           ./test_pump | tee pump.txt
           ./test_chain
+          ./test_probe
           ./test_soak | tee soak.txt   # one simulated hour of a long evening of play (~20 s)
           echo "::notice title=Engine tests::$(grep -c 'underruns 0' bridge.txt) drift scenarios without gaps; push mode: $(grep -o 'path ~[0-9]* ms' pump.txt | head -1 | tr -d '~') for VB-CABLE -> 10 ms headset"
 
@@ -73,7 +75,7 @@ jobs:
           mkdir out &&
           "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:anycpu /optimize+
           /win32icon:assets\app.ico /out:out\VolumeGuard.exe
-          /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll src\*.cs &&
+          /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll /r:System.IO.Compression.dll src\*.cs &&
           copy LICENSE out\LICENSE &&
           copy native-bin\vgaudio.dll out\vgaudio.dll
 
@@ -81,7 +83,7 @@ jobs:
         shell: cmd
         run: >
           "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe /main:VolumeGuard.Tests.TestProgram
-          /out:LimiterTests.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll
+          /out:LimiterTests.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll /r:System.IO.Compression.dll
           src\*.cs tests\LimiterTests.cs &&
           LimiterTests.exe
 
@@ -107,7 +109,7 @@ jobs:
             [DllImport(@"$dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] public static extern int vg_route_app(uint pid, string id);
           }
           "@
-          if ([Vg]::vg_version() -ne 4) { throw "vg_version via P/Invoke" }
+          if ([Vg]::vg_version() -ne 5) { throw "vg_version via P/Invoke" }
           if ([Vg]::vg_list_apps($null, 0) -lt 1) { throw "vg_list_apps via P/Invoke" }
           if ([Vg]::vg_route_app(0, $null) -ne -1) { throw "vg_route_app via P/Invoke" }
           if ([Vg]::vg_start("same", "same") -ne -2) { throw "vg_start via P/Invoke" }
@@ -127,6 +129,47 @@ jobs:
           $out
           if ($code -ne 0) { throw "vgaudio hang test failed" }
           "::notice title=Hang test::$($out | Select-String 'hung audio call')"
+
+      # The real windows on a real Windows (made-up data, no sound), to look at before a release.
+      - name: Screenshots
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory shots | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          foreach ($shot in @(@('main', '--demo'), @('processing', '--demo --processing'), @('advanced', '--demo --advanced'), @('menu', '--demo --menu'))) {
+            $p = Start-Process out/VolumeGuard.exe -ArgumentList $shot[1] -PassThru
+            Start-Sleep 6
+            if ($p.HasExited) { throw "VolumeGuard.exe $($shot[1]) ended by itself (exit code $($p.ExitCode))" }
+            $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD/shots/$($shot[0]).png")
+            Stop-Process $p
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: shots/
+
+      # Updating (2.8.8): the new copy waits for the old one to end before it takes over; if it did not wait, it would
+      # find the old copy running, ask it to show its window and exit.
+      - name: Restart after an update
+        shell: pwsh
+        run: |
+          $old = Start-Process out/VolumeGuard.exe -ArgumentList '--tray' -PassThru
+          Start-Sleep 5
+          if ($old.HasExited) { throw 'the first copy ended by itself' }
+          Set-Content out/vgaudio.dll.vgold 'left by the update'
+          $new = Start-Process out/VolumeGuard.exe -ArgumentList "--updated $($old.Id) --tray" -PassThru
+          Start-Sleep 3
+          if ($new.HasExited) { throw 'the new copy did not wait for the old one' }
+          Stop-Process $old
+          Start-Sleep 8
+          if ($new.HasExited) { throw 'the new copy did not take over' }
+          if (Test-Path out/vgaudio.dll.vgold) { throw 'the old files were not deleted' }
+          Stop-Process $new
+          "::notice title=Update::the new copy waited for the old one, took over and deleted the old files"
 
       # Product name and version are part of the signing policy: make sure the exe carries the right ones.
       - name: Check product name and version
